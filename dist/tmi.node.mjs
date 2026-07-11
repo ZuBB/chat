@@ -46,8 +46,8 @@ var Identity = class _Identity {
       throw new Error("Invalid token");
   }
   [/* @__PURE__ */ Symbol.for("nodejs.util.inspect.custom")]() {
-    let name = this.name ? `"${this.name}"` : "undefined", id = this.id ? `"${this.id}"` : this.id === "" ? '""' : "undefined", token = this.token ? typeof this.token == "string" ? this.token === "" ? '""' : "[hidden]" : "[hidden function]" : "undefined";
-    return `Identity { name: ${name}, id: ${id}, token: ${token} }`;
+    let name = this.name ? `"${this.name}"` : "undefined", id = this.id ? `"${this.id}"` : this.id === "" ? '""' : "undefined", token = "undefined";
+    return typeof this.token == "string" ? token = this.token === "" ? '""' : "[hidden]" : this.token && (token = "[hidden function]"), `Identity { name: ${name}, id: ${id}, token: ${token} }`;
   }
 };
 
@@ -304,6 +304,7 @@ var Client = class extends EventEmitter {
   identity = new Identity();
   didConnectAnonymously;
   wasCloseCalled = !1;
+  reconnectPromise;
   constructor(opts) {
     super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs);
   }
@@ -312,43 +313,60 @@ var Client = class extends EventEmitter {
       throw new Error("Client is already connected");
     this.wasCloseCalled = !1, this.didConnectAnonymously = void 0;
     let socket = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
-    this.socket = socket, socket.onmessage = (e) => this.onSocketMessage(e), socket.onclose = (e) => this.onSocketClose(e), socket.onopen = (e) => this.onSocketOpen(e), socket.onerror = (e) => this.onSocketError(e);
+    this.socket = socket, socket.onmessage = (e) => {
+      this.socket === socket && this.onSocketMessage(e);
+    }, socket.onclose = (e) => {
+      this.socket === socket && this.onSocketClose(e);
+    }, socket.onopen = (e) => {
+      this.socket === socket && this.onSocketOpen(e);
+    }, socket.onerror = (e) => {
+      this.socket === socket && this.onSocketError(e);
+    };
   }
   close() {
-    this.wasCloseCalled = !0, this.isConnected() && this.socket.close();
+    this.wasCloseCalled = !0, this.keepalive.cancelReconnect?.(), this.closeSocket();
   }
-  async reconnect(reason = "reconnect called") {
+  reconnect(reason = "reconnect called") {
+    return this.reconnectPromise ? this.reconnectPromise : (this.reconnectPromise = this.performReconnect(reason).finally(() => {
+      this.reconnectPromise = void 0;
+    }), this.reconnectPromise);
+  }
+  async performReconnect(reason) {
     if (this.keepalive.reconnectTimeout)
       throw new Error("Cannot reconnect while already reconnecting");
-    this.close();
-    let reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4);
-    this.emit("reconnecting", {
-      attempts: this.keepalive.reconnectAttempts,
-      waitTime: reconnectWaitTime,
-      reason
-    });
-    let hasSettled = !1, resolve, reject, promise = new Promise((res, rej) => {
+    this.closeSocket();
+    let reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4), hasSettled = !1, resolve, reject, promise = new Promise((res, rej) => {
       resolve = res, reject = rej;
     });
     this.keepalive.cancelReconnect = () => {
       this.keepalive.reconnectTimeout && (clearTimeout(this.keepalive.reconnectTimeout), this.keepalive.reconnectTimeout = void 0), hasSettled || (hasSettled = !0, reject(new Error("Reconnect cancelled")));
     }, this.keepalive.reconnectTimeout = setTimeout(() => {
       this.keepalive.cancelReconnect = void 0, this.keepalive.reconnectTimeout = void 0, hasSettled || (hasSettled = !0, this.connect(), resolve());
-    }, reconnectWaitTime);
+    }, reconnectWaitTime), this.emit("reconnecting", {
+      attempts: this.keepalive.reconnectAttempts,
+      waitTime: reconnectWaitTime,
+      reason
+    });
     try {
       await promise;
     } catch (err) {
       throw this.keepalive.reconnectTimeout && clearTimeout(this.keepalive.reconnectTimeout), this.keepalive.cancelReconnect = void 0, this.keepalive.reconnectTimeout = void 0, err;
     }
   }
+  closeSocket() {
+    this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED && this.socket.close();
+  }
+  requestReconnect(reason) {
+    this.reconnect(reason).catch((err) => {
+      this.emit("error", err);
+    });
+  }
   onSocketMessage(event) {
     event.data.trim().split(`\r
 `).forEach((line) => this.onIrcLine(line));
   }
   onSocketClose(event) {
-    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.reconnect("Socket was closed unexpectedly").catch((err) => {
-      this.emit("error", err);
-    }), this.emit("close", {
+    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
       reason: event.reason,
       code: event.code,
       wasCloseCalled: this.wasCloseCalled
@@ -1119,7 +1137,7 @@ var Client = class extends EventEmitter {
   }
   ping() {
     this.keepalive.lastPingSent = Date.now(), this.sendIrc({ command: "PING" }), this.keepalive.pingTimeout = setTimeout(() => {
-      this.reconnect("Ping timeout exceeded");
+      this.requestReconnect("Ping timeout exceeded");
     }, this.keepalive.pingTimeoutSeconds * 1e3);
   }
   async joinPendingChannels() {

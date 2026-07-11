@@ -249,7 +249,12 @@ var tmi = (() => {
     [/* @__PURE__ */ Symbol.for("nodejs.util.inspect.custom")]() {
       const name = this.name ? `"${this.name}"` : "undefined";
       const id = this.id ? `"${this.id}"` : this.id === "" ? '""' : "undefined";
-      const token = this.token ? typeof this.token === "string" ? this.token === "" ? '""' : "[hidden]" : "[hidden function]" : "undefined";
+      let token = "undefined";
+      if (typeof this.token === "string") {
+        token = this.token === "" ? '""' : "[hidden]";
+      } else if (this.token) {
+        token = "[hidden function]";
+      }
       return `Identity { name: ${name}, id: ${id}, token: ${token} }`;
     }
   };
@@ -544,6 +549,7 @@ var tmi = (() => {
     identity = new Identity();
     didConnectAnonymously;
     wasCloseCalled = false;
+    reconnectPromise;
     constructor(opts) {
       super();
       this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -565,28 +571,37 @@ var tmi = (() => {
       this.didConnectAnonymously = void 0;
       const socket = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
       this.socket = socket;
-      socket.onmessage = (e) => this.onSocketMessage(e);
-      socket.onclose = (e) => this.onSocketClose(e);
-      socket.onopen = (e) => this.onSocketOpen(e);
-      socket.onerror = (e) => this.onSocketError(e);
+      socket.onmessage = (e) => {
+        if (this.socket === socket) this.onSocketMessage(e);
+      };
+      socket.onclose = (e) => {
+        if (this.socket === socket) this.onSocketClose(e);
+      };
+      socket.onopen = (e) => {
+        if (this.socket === socket) this.onSocketOpen(e);
+      };
+      socket.onerror = (e) => {
+        if (this.socket === socket) this.onSocketError(e);
+      };
     }
     close() {
       this.wasCloseCalled = true;
-      if (this.isConnected()) {
-        this.socket.close();
-      }
+      this.keepalive.cancelReconnect?.();
+      this.closeSocket();
     }
-    async reconnect(reason = "reconnect called") {
+    reconnect(reason = "reconnect called") {
+      if (this.reconnectPromise) return this.reconnectPromise;
+      this.reconnectPromise = this.performReconnect(reason).finally(() => {
+        this.reconnectPromise = void 0;
+      });
+      return this.reconnectPromise;
+    }
+    async performReconnect(reason) {
       if (this.keepalive.reconnectTimeout) {
         throw new Error("Cannot reconnect while already reconnecting");
       }
-      this.close();
+      this.closeSocket();
       const reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4);
-      this.emit("reconnecting", {
-        attempts: this.keepalive.reconnectAttempts,
-        waitTime: reconnectWaitTime,
-        reason
-      });
       let hasSettled = false;
       let resolve;
       let reject;
@@ -613,6 +628,11 @@ var tmi = (() => {
           resolve();
         }
       }, reconnectWaitTime);
+      this.emit("reconnecting", {
+        attempts: this.keepalive.reconnectAttempts,
+        waitTime: reconnectWaitTime,
+        reason
+      });
       try {
         await promise;
       } catch (err) {
@@ -624,6 +644,16 @@ var tmi = (() => {
         throw err;
       }
     }
+    closeSocket() {
+      if (this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
+        this.socket.close();
+      }
+    }
+    requestReconnect(reason) {
+      void this.reconnect(reason).catch((err) => {
+        this.emit("error", err);
+      });
+    }
     onSocketMessage(event) {
       event.data.trim().split("\r\n").forEach((line) => this.onIrcLine(line));
     }
@@ -632,9 +662,7 @@ var tmi = (() => {
       clearTimeout(this.keepalive.pingTimeout);
       this.clearChannels();
       if (!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
-        this.reconnect("Socket was closed unexpectedly").catch((err) => {
-          this.emit("error", err);
-        });
+        this.requestReconnect("Socket was closed unexpectedly");
       }
       this.emit("close", {
         reason: event.reason,
@@ -1527,7 +1555,7 @@ var tmi = (() => {
       this.keepalive.lastPingSent = Date.now();
       this.sendIrc({ command: "PING" });
       this.keepalive.pingTimeout = setTimeout(() => {
-        this.reconnect("Ping timeout exceeded");
+        this.requestReconnect("Ping timeout exceeded");
       }, this.keepalive.pingTimeoutSeconds * 1e3);
     }
     async joinPendingChannels() {

@@ -101,10 +101,14 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     identity: Identity;
     didConnectAnonymously?: boolean;
     wasCloseCalled: boolean;
+    private reconnectPromise?;
     constructor(opts?: Partial<ClientOptions>);
     connect(): void;
     close(): void;
     reconnect(reason?: string): Promise<void>;
+    private performReconnect;
+    private closeSocket;
+    private requestReconnect;
     private onSocketMessage;
     private onSocketClose;
     private onSocketOpen;
