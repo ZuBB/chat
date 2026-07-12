@@ -580,6 +580,12 @@ var tmi = (() => {
     socketOpenTimeoutMs = 15e3;
     authenticationTimeoutMs = 15e3;
     joinTimeoutMs = 15e3;
+    reconnectBaseDelayMs = 1e3;
+    reconnectMultiplier = 1.23;
+    reconnectMaxDelayMs = 6e4;
+    reconnectStableResetMs = 3e4;
+    random = Math.random;
+    reconnectStableTimer;
     pendingWaitCancellations = /* @__PURE__ */ new Set();
     terminalAuthenticationFailure = false;
     constructor(opts) {
@@ -604,12 +610,24 @@ var tmi = (() => {
       this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs;
       this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs;
       this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
+      this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs;
+      this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier;
+      this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs;
+      this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs;
+      this.random = opts?.random ?? this.random;
     }
     setState(current) {
       if (this.state === current) return;
       const previous = this.state;
       this.state = current;
       this.emit("stateChange", { previous, current, generation: this.generation });
+      clearTimeout(this.reconnectStableTimer);
+      if (current === "ready") {
+        this.reconnectStableTimer = setTimeout(() => {
+          if (this.state === "ready") this.keepalive.reconnectAttempts = 0;
+        }, this.reconnectStableResetMs);
+        this.reconnectStableTimer.unref?.();
+      }
     }
     connect() {
       if (this.isConnected()) {
@@ -668,7 +686,11 @@ var tmi = (() => {
       }
       this.closeSocket();
       this.setState("reconnecting");
-      const reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4);
+      const exponentialDelay = Math.min(
+        this.reconnectBaseDelayMs * this.reconnectMultiplier ** this.keepalive.reconnectAttempts++,
+        this.reconnectMaxDelayMs
+      );
+      const reconnectWaitTime = exponentialDelay / 2 + this.random() * exponentialDelay / 2;
       let hasSettled = false;
       let resolve;
       let reject;
@@ -736,6 +758,7 @@ var tmi = (() => {
       this.stopKeepalive();
       clearTimeout(this.socketOpenTimeout);
       clearTimeout(this.authenticationTimeout);
+      clearTimeout(this.reconnectStableTimer);
       if (this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
         this.socket.close();
       }
@@ -769,7 +792,6 @@ var tmi = (() => {
     async onSocketOpen(socket, event) {
       clearTimeout(this.socketOpenTimeout);
       this.setState("authenticating");
-      this.keepalive.reconnectAttempts = 0;
       let token = "schmoopiie";
       let isAnon = this.identity.isAnonymous();
       if (!isAnon) {

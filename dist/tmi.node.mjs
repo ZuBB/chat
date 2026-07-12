@@ -331,15 +331,23 @@ var ConnectionClosedError = class extends Error {
   socketOpenTimeoutMs = 15e3;
   authenticationTimeoutMs = 15e3;
   joinTimeoutMs = 15e3;
+  reconnectBaseDelayMs = 1e3;
+  reconnectMultiplier = 1.23;
+  reconnectMaxDelayMs = 6e4;
+  reconnectStableResetMs = 3e4;
+  random = Math.random;
+  reconnectStableTimer;
   pendingWaitCancellations = /* @__PURE__ */ new Set();
   terminalAuthenticationFailure = !1;
   constructor(opts) {
-    super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
+    super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs, this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs, this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier, this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs, this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs, this.random = opts?.random ?? this.random;
   }
   setState(current) {
     if (this.state === current) return;
     let previous = this.state;
-    this.state = current, this.emit("stateChange", { previous, current, generation: this.generation });
+    this.state = current, this.emit("stateChange", { previous, current, generation: this.generation }), clearTimeout(this.reconnectStableTimer), current === "ready" && (this.reconnectStableTimer = setTimeout(() => {
+      this.state === "ready" && (this.keepalive.reconnectAttempts = 0);
+    }, this.reconnectStableResetMs), this.reconnectStableTimer.unref?.());
   }
   connect() {
     if (this.isConnected())
@@ -375,7 +383,10 @@ var ConnectionClosedError = class extends Error {
     if (this.keepalive.reconnectTimeout)
       throw new Error("Cannot reconnect while already reconnecting");
     this.closeSocket(), this.setState("reconnecting");
-    let reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4), hasSettled = !1, resolve, reject, promise = new Promise((res, rej) => {
+    let exponentialDelay = Math.min(
+      this.reconnectBaseDelayMs * this.reconnectMultiplier ** this.keepalive.reconnectAttempts++,
+      this.reconnectMaxDelayMs
+    ), reconnectWaitTime = exponentialDelay / 2 + this.random() * exponentialDelay / 2, hasSettled = !1, resolve, reject, promise = new Promise((res, rej) => {
       resolve = res, reject = rej;
     });
     this.keepalive.cancelReconnect = () => {
@@ -407,7 +418,7 @@ var ConnectionClosedError = class extends Error {
     return this.waitForState("ready");
   }
   closeSocket() {
-    this.stopKeepalive(), clearTimeout(this.socketOpenTimeout), clearTimeout(this.authenticationTimeout), this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED && this.socket.close();
+    this.stopKeepalive(), clearTimeout(this.socketOpenTimeout), clearTimeout(this.authenticationTimeout), clearTimeout(this.reconnectStableTimer), this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED && this.socket.close();
   }
   requestReconnect(reason) {
     this.reconnect(reason).catch((err) => {
@@ -429,7 +440,7 @@ var ConnectionClosedError = class extends Error {
     for (let cancel of [...this.pendingWaitCancellations]) cancel(error);
   }
   async onSocketOpen(socket, event) {
-    clearTimeout(this.socketOpenTimeout), this.setState("authenticating"), this.keepalive.reconnectAttempts = 0;
+    clearTimeout(this.socketOpenTimeout), this.setState("authenticating");
     let token = "schmoopiie", isAnon = this.identity.isAnonymous();
     if (!isAnon) {
       let tokenValue = await this.withTimeout(

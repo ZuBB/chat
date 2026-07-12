@@ -15,6 +15,11 @@ export interface ClientOptions {
     tokenTimeoutMs: number;
     authenticationTimeoutMs: number;
     joinTimeoutMs: number;
+    reconnectBaseDelayMs: number;
+    reconnectMultiplier: number;
+    reconnectMaxDelayMs: number;
+    reconnectStableResetMs: number;
+    random: () => number;
     /**
      * Set the minimum delay between sending join method calls for channels queued with the Client options or after
      * reconnecting. Defaults to `500` milliseconds.
@@ -134,6 +139,12 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private socketOpenTimeoutMs;
     private authenticationTimeoutMs;
     private joinTimeoutMs;
+    private reconnectBaseDelayMs;
+    private reconnectMultiplier;
+    private reconnectMaxDelayMs;
+    private reconnectStableResetMs;
+    private random;
+    private reconnectStableTimer?;
     private pendingWaitCancellations;
     private terminalAuthenticationFailure;
     constructor(opts?: Partial<ClientOptions>);
