@@ -523,6 +523,20 @@ var AuthenticationError = class extends Error {
   }
   transient;
 };
+var CommandTimeoutError = class extends Error {
+  constructor(command, channel, generation, timeoutMs) {
+    super(`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`);
+    this.command = command;
+    this.channel = channel;
+    this.generation = generation;
+    this.timeoutMs = timeoutMs;
+    this.name = "CommandTimeoutError";
+  }
+  command;
+  channel;
+  generation;
+  timeoutMs;
+};
 var Client = class extends EventEmitter {
   socket = void 0;
   keepalive = {
@@ -554,6 +568,11 @@ var Client = class extends EventEmitter {
   reconnectStableResetMs = 3e4;
   random = Math.random;
   reconnectStableTimer;
+  commandTimeoutDefaultMs = 5e3;
+  commandTimeoutMinMs = 3e3;
+  commandTimeoutMaxMs = 15e3;
+  commandTimeoutMarginMs = 1e3;
+  smoothedRttMs;
   pendingWaitCancellations = /* @__PURE__ */ new Set();
   terminalAuthenticationFailure = false;
   constructor(opts) {
@@ -583,6 +602,10 @@ var Client = class extends EventEmitter {
     this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs;
     this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs;
     this.random = opts?.random ?? this.random;
+    this.commandTimeoutDefaultMs = opts?.commandTimeoutDefaultMs ?? this.commandTimeoutDefaultMs;
+    this.commandTimeoutMinMs = opts?.commandTimeoutMinMs ?? this.commandTimeoutMinMs;
+    this.commandTimeoutMaxMs = opts?.commandTimeoutMaxMs ?? this.commandTimeoutMaxMs;
+    this.commandTimeoutMarginMs = opts?.commandTimeoutMarginMs ?? this.commandTimeoutMarginMs;
   }
   setState(current) {
     if (this.state === current) return;
@@ -890,6 +913,7 @@ var Client = class extends EventEmitter {
       throw new Error("Received PONG without having sent a PING");
     }
     this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent;
+    this.smoothedRttMs = this.smoothedRttMs === void 0 ? this.keepalive.latencyMs : this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2;
     this.emit("pong");
   }
   handlePRIVMSG({ tags, prefix, channel: channelString, params }) {
@@ -1710,7 +1734,11 @@ var Client = class extends EventEmitter {
     return new Promise((resolve, reject) => {
       const generation = this.generation;
       const failOnDrop = opts?.failOnDrop ?? true;
-      const timeoutMs = opts?.timeoutMs ?? Math.max(1e3, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2));
+      const adaptiveTimeout = this.smoothedRttMs === void 0 ? this.commandTimeoutDefaultMs : this.smoothedRttMs * 2 + this.commandTimeoutMarginMs;
+      const timeoutMs = opts?.timeoutMs ?? Math.max(
+        this.commandTimeoutMinMs,
+        Math.min(this.commandTimeoutMaxMs, adaptiveTimeout)
+      );
       const channelHint = opts?.channelHint;
       const commandListener = (ircMessage) => {
         if (ircMessage.command === command && (!channelHint || ircMessage.channel === channelHint) && (!filterCallback || filterCallback(ircMessage))) {
@@ -1741,10 +1769,7 @@ var Client = class extends EventEmitter {
       };
       const timeout = setTimeout(() => {
         stop();
-        const err = new Error(
-          `Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`,
-          { cause: command }
-        );
+        const err = new CommandTimeoutError(command, channelHint, generation, timeoutMs);
         reject(err);
       }, timeoutMs);
       if (typeof timeout !== "number" && timeout) {
@@ -1769,6 +1794,7 @@ export {
   Channel,
   ChannelPlaceholder,
   Client,
+  CommandTimeoutError,
   ConnectionClosedError,
   src_default as default,
   parseTag2 as parseTag

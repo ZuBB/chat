@@ -306,6 +306,19 @@ var ConnectionClosedError = class extends Error {
     this.name = "AuthenticationError";
   }
   transient;
+}, CommandTimeoutError = class extends Error {
+  constructor(command, channel, generation, timeoutMs) {
+    super(`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`);
+    this.command = command;
+    this.channel = channel;
+    this.generation = generation;
+    this.timeoutMs = timeoutMs;
+    this.name = "CommandTimeoutError";
+  }
+  command;
+  channel;
+  generation;
+  timeoutMs;
 }, Client = class extends EventEmitter {
   socket = void 0;
   keepalive = {
@@ -337,10 +350,15 @@ var ConnectionClosedError = class extends Error {
   reconnectStableResetMs = 3e4;
   random = Math.random;
   reconnectStableTimer;
+  commandTimeoutDefaultMs = 5e3;
+  commandTimeoutMinMs = 3e3;
+  commandTimeoutMaxMs = 15e3;
+  commandTimeoutMarginMs = 1e3;
+  smoothedRttMs;
   pendingWaitCancellations = /* @__PURE__ */ new Set();
   terminalAuthenticationFailure = !1;
   constructor(opts) {
-    super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs, this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs, this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier, this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs, this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs, this.random = opts?.random ?? this.random;
+    super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs, this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs, this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier, this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs, this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs, this.random = opts?.random ?? this.random, this.commandTimeoutDefaultMs = opts?.commandTimeoutDefaultMs ?? this.commandTimeoutDefaultMs, this.commandTimeoutMinMs = opts?.commandTimeoutMinMs ?? this.commandTimeoutMinMs, this.commandTimeoutMaxMs = opts?.commandTimeoutMaxMs ?? this.commandTimeoutMaxMs, this.commandTimeoutMarginMs = opts?.commandTimeoutMarginMs ?? this.commandTimeoutMarginMs;
   }
   setState(current) {
     if (this.state === current) return;
@@ -540,7 +558,7 @@ var ConnectionClosedError = class extends Error {
   handlePONG(ircMessage) {
     if (clearTimeout(this.keepalive.pingTimeout), this.keepalive.pingTimeout = void 0, this.keepalive.lastPongReceivedAt = Date.now(), this.keepalive.lastPingSent === void 0)
       throw new Error("Received PONG without having sent a PING");
-    this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent, this.emit("pong");
+    this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent, this.smoothedRttMs = this.smoothedRttMs === void 0 ? this.keepalive.latencyMs : this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2, this.emit("pong");
   }
   handlePRIVMSG({ tags, prefix, channel: channelString, params }) {
     let channel = this.getChannelById(tags.roomId) ?? this.getChannelPlaceholder(tags.roomId, channelString), text = params[0], isAction = text.startsWith(ACTION_MESSAGE_PREFIX) && text.endsWith(ACTION_MESSAGE_SUFFIX);
@@ -1248,7 +1266,10 @@ var ConnectionClosedError = class extends Error {
   }
   waitForCommand(command, filterCallback, opts) {
     return new Promise((resolve, reject) => {
-      let generation = this.generation, failOnDrop = opts?.failOnDrop ?? !0, timeoutMs = opts?.timeoutMs ?? Math.max(1e3, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2)), channelHint = opts?.channelHint, commandListener = (ircMessage) => {
+      let generation = this.generation, failOnDrop = opts?.failOnDrop ?? !0, adaptiveTimeout = this.smoothedRttMs === void 0 ? this.commandTimeoutDefaultMs : this.smoothedRttMs * 2 + this.commandTimeoutMarginMs, timeoutMs = opts?.timeoutMs ?? Math.max(
+        this.commandTimeoutMinMs,
+        Math.min(this.commandTimeoutMaxMs, adaptiveTimeout)
+      ), channelHint = opts?.channelHint, commandListener = (ircMessage) => {
         ircMessage.command === command && (!channelHint || ircMessage.channel === channelHint) && (!filterCallback || filterCallback(ircMessage)) && (stop(), clearTimeout(timeout), resolve(ircMessage));
       }, dropListener = (event) => {
         channelHint && event.channel.toString() !== channelHint || (stop(), reject(new Error(`Message dropped: ${event.reason}`, { cause: event })));
@@ -1258,10 +1279,7 @@ var ConnectionClosedError = class extends Error {
         error.generation === generation && (stop(), clearTimeout(timeout), reject(error));
       }, timeout = setTimeout(() => {
         stop();
-        let err = new Error(
-          `Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`,
-          { cause: command }
-        );
+        let err = new CommandTimeoutError(command, channelHint, generation, timeoutMs);
         reject(err);
       }, timeoutMs);
       typeof timeout != "number" && timeout && timeout.unref?.(), this.on("ircMessage", commandListener), this.pendingWaitCancellations.add(cancelOnClose), failOnDrop && this.on("messageDropped", dropListener);
@@ -1279,6 +1297,7 @@ export {
   Channel,
   ChannelPlaceholder,
   Client,
+  CommandTimeoutError,
   ConnectionClosedError,
   src_default as default,
   parseTag

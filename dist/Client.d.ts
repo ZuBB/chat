@@ -20,6 +20,10 @@ export interface ClientOptions {
     reconnectMaxDelayMs: number;
     reconnectStableResetMs: number;
     random: () => number;
+    commandTimeoutDefaultMs: number;
+    commandTimeoutMinMs: number;
+    commandTimeoutMaxMs: number;
+    commandTimeoutMarginMs: number;
     /**
      * Set the minimum delay between sending join method calls for channels queued with the Client options or after
      * reconnecting. Defaults to `500` milliseconds.
@@ -56,6 +60,13 @@ export declare class ConnectionClosedError extends Error {
 export declare class AuthenticationError extends Error {
     readonly transient: boolean;
     constructor(message: string, transient: boolean, options?: ErrorOptions);
+}
+export declare class CommandTimeoutError extends Error {
+    readonly command: string;
+    readonly channel: string | undefined;
+    readonly generation: number;
+    readonly timeoutMs: number;
+    constructor(command: string, channel: string | undefined, generation: number, timeoutMs: number);
 }
 export type OtherEvents = {
     ircMessage: [ircMessage: IrcMessage];
@@ -145,6 +156,11 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private reconnectStableResetMs;
     private random;
     private reconnectStableTimer?;
+    private commandTimeoutDefaultMs;
+    private commandTimeoutMinMs;
+    private commandTimeoutMaxMs;
+    private commandTimeoutMarginMs;
+    private smoothedRttMs?;
     private pendingWaitCancellations;
     private terminalAuthenticationFailure;
     constructor(opts?: Partial<ClientOptions>);
