@@ -371,7 +371,9 @@ var ConnectionClosedError = class extends Error {
     }, socket.onclose = (e) => {
       this.socket === socket && this.onSocketClose(e);
     }, socket.onopen = (e) => {
-      this.socket === socket && this.onSocketOpen(e);
+      this.socket === socket && this.onSocketOpen(socket, e).catch((error) => {
+        this.socket === socket && (this.emit("error", error), this.requestReconnect("Connection setup failed"));
+      });
     }, socket.onerror = (e) => {
       this.socket === socket && this.onSocketError(e);
     }, this.socketOpenTimeout = setTimeout(() => {
@@ -430,16 +432,17 @@ var ConnectionClosedError = class extends Error {
   cancelPendingWaits(error) {
     for (let cancel of [...this.pendingWaitCancellations]) cancel(error);
   }
-  async onSocketOpen(event) {
+  async onSocketOpen(socket, event) {
     clearTimeout(this.socketOpenTimeout), this.setState("authenticating"), this.keepalive.reconnectAttempts = 0;
     let token = "schmoopiie", isAnon = this.identity.isAnonymous();
     if (!isAnon) {
       let tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, "Token resolution timeout exceeded");
+      if (this.socket !== socket) return;
       tokenValue ? token = `oauth:${tokenValue}` : isAnon = !0;
     }
-    this.didConnectAnonymously = isAnon, this.sendIrc({ command: "CAP REQ", params: ["twitch.tv/commands", "twitch.tv/tags"] }), this.sendIrc({ command: "PASS", params: [token] }), this.sendIrc({ command: "NICK", params: [isAnon ? "justinfan123456" : "justinfan"] }), this.authenticationTimeout = setTimeout(() => {
+    this.socket === socket && (this.didConnectAnonymously = isAnon, this.sendIrc({ command: "CAP REQ", params: ["twitch.tv/commands", "twitch.tv/tags"] }), this.sendIrc({ command: "PASS", params: [token] }), this.sendIrc({ command: "NICK", params: [isAnon ? "justinfan123456" : "justinfan"] }), this.authenticationTimeout = setTimeout(() => {
       this.requestReconnect("IRC authentication timeout exceeded");
-    }, this.authenticationTimeoutMs), this.authenticationTimeout.unref?.();
+    }, this.authenticationTimeoutMs), this.authenticationTimeout.unref?.());
   }
   withTimeout(promise, timeoutMs, message) {
     return new Promise((resolve, reject) => {

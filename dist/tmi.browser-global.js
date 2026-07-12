@@ -618,7 +618,14 @@ var tmi = (() => {
         if (this.socket === socket) this.onSocketClose(e);
       };
       socket.onopen = (e) => {
-        if (this.socket === socket) this.onSocketOpen(e);
+        if (this.socket === socket) {
+          void this.onSocketOpen(socket, e).catch((error) => {
+            if (this.socket === socket) {
+              this.emit("error", error);
+              this.requestReconnect("Connection setup failed");
+            }
+          });
+        }
       };
       socket.onerror = (e) => {
         if (this.socket === socket) this.onSocketError(e);
@@ -726,7 +733,7 @@ var tmi = (() => {
     cancelPendingWaits(error) {
       for (const cancel of [...this.pendingWaitCancellations]) cancel(error);
     }
-    async onSocketOpen(event) {
+    async onSocketOpen(socket, event) {
       clearTimeout(this.socketOpenTimeout);
       this.setState("authenticating");
       this.keepalive.reconnectAttempts = 0;
@@ -734,12 +741,14 @@ var tmi = (() => {
       let isAnon = this.identity.isAnonymous();
       if (!isAnon) {
         const tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, "Token resolution timeout exceeded");
+        if (this.socket !== socket) return;
         if (tokenValue) {
           token = `oauth:${tokenValue}`;
         } else {
           isAnon = true;
         }
       }
+      if (this.socket !== socket) return;
       this.didConnectAnonymously = isAnon;
       this.sendIrc({ command: "CAP REQ", params: ["twitch.tv/commands", "twitch.tv/tags"] });
       this.sendIrc({ command: "PASS", params: [token] });
