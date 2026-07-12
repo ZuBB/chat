@@ -562,6 +562,12 @@ var tmi = (() => {
       if (opts?.joinDelayMs !== void 0) {
         this.pendingChannelJoinDelayMs = opts.joinDelayMs;
       }
+      if (opts?.pingIntervalMs !== void 0) {
+        this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3;
+      }
+      if (opts?.pingTimeoutMs !== void 0) {
+        this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3;
+      }
     }
     connect() {
       if (this.isConnected()) {
@@ -645,6 +651,7 @@ var tmi = (() => {
       }
     }
     closeSocket() {
+      this.stopKeepalive();
       if (this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
         this.socket.close();
       }
@@ -773,6 +780,7 @@ var tmi = (() => {
     }
     handlePONG(ircMessage) {
       clearTimeout(this.keepalive.pingTimeout);
+      this.keepalive.pingTimeout = void 0;
       this.keepalive.lastPongReceivedAt = Date.now();
       if (this.keepalive.lastPingSent === void 0) {
         throw new Error("Received PONG without having sent a PING");
@@ -1475,6 +1483,7 @@ var tmi = (() => {
     }
     handle376(ircMessage) {
       this.identity.name = ircMessage.params[0];
+      this.startKeepalive();
       this.emit("connect");
       this.joinPendingChannels();
     }
@@ -1552,11 +1561,25 @@ var tmi = (() => {
       return `tmi.js-${nonce}`;
     }
     ping() {
+      if (this.keepalive.pingTimeout || !this.isConnected()) {
+        return;
+      }
       this.keepalive.lastPingSent = Date.now();
       this.sendIrc({ command: "PING" });
       this.keepalive.pingTimeout = setTimeout(() => {
         this.requestReconnect("Ping timeout exceeded");
       }, this.keepalive.pingTimeoutSeconds * 1e3);
+    }
+    startKeepalive() {
+      this.stopKeepalive();
+      this.keepalive.pingInterval = setInterval(() => this.ping(), this.keepalive.pingIntervalSeconds * 1e3);
+      this.keepalive.pingInterval.unref?.();
+    }
+    stopKeepalive() {
+      clearInterval(this.keepalive.pingInterval);
+      clearTimeout(this.keepalive.pingTimeout);
+      this.keepalive.pingInterval = void 0;
+      this.keepalive.pingTimeout = void 0;
     }
     async joinPendingChannels() {
       for (const channel of this.channelsPendingJoin) {

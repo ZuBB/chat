@@ -7,6 +7,10 @@ import type { GlobalUserState, Message, Moderation, RoomState, Raid, Subscriptio
 export interface ClientOptions {
     token: TokenValue;
     channels: string[];
+    /** Interval between client-originated IRC PING commands. Defaults to 15 seconds. */
+    pingIntervalMs: number;
+    /** Time to wait for PONG before reconnecting. Defaults to 10 seconds. */
+    pingTimeoutMs: number;
     /**
      * Set the minimum delay between sending join method calls for channels queued with the Client options or after
      * reconnecting. Defaults to `500` milliseconds.
@@ -149,6 +153,8 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     reply(channelName: string | Channel, message: string, replyParentMsgId: string, tags?: Record<string, any>): Promise<IrcMessage>;
     private generateClientNonce;
     private ping;
+    private startKeepalive;
+    private stopKeepalive;
     private joinPendingChannels;
     private waitForCommand;
 }
