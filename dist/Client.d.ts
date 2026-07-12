@@ -11,6 +11,10 @@ export interface ClientOptions {
     pingIntervalMs: number;
     /** Time to wait for PONG before reconnecting. Defaults to 10 seconds. */
     pingTimeoutMs: number;
+    socketOpenTimeoutMs: number;
+    tokenTimeoutMs: number;
+    authenticationTimeoutMs: number;
+    joinTimeoutMs: number;
     /**
      * Set the minimum delay between sending join method calls for channels queued with the Client options or after
      * reconnecting. Defaults to `500` milliseconds.
@@ -31,7 +35,13 @@ export type ConnectionEvents = {
         reason: string;
     };
     pong: void;
+    stateChange: {
+        previous: ConnectionState;
+        current: ConnectionState;
+        generation: number;
+    };
 };
+export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
 export type OtherEvents = {
     ircMessage: [ircMessage: IrcMessage];
     error: [error: Error];
@@ -106,7 +116,16 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     didConnectAnonymously?: boolean;
     wasCloseCalled: boolean;
     private reconnectPromise?;
+    state: ConnectionState;
+    private generation;
+    private socketOpenTimeout?;
+    private authenticationTimeout?;
+    private tokenTimeoutMs;
+    private socketOpenTimeoutMs;
+    private authenticationTimeoutMs;
+    private joinTimeoutMs;
     constructor(opts?: Partial<ClientOptions>);
+    private setState;
     connect(): void;
     close(): void;
     reconnect(reason?: string): Promise<void>;
@@ -116,6 +135,7 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private onSocketMessage;
     private onSocketClose;
     private onSocketOpen;
+    private withTimeout;
     private onSocketError;
     getChannelById(id: string): Channel | undefined;
     getChannelByLogin(login: string): Channel | undefined;

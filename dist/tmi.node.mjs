@@ -305,13 +305,26 @@ var Client = class extends EventEmitter {
   didConnectAnonymously;
   wasCloseCalled = !1;
   reconnectPromise;
+  state = "disconnected";
+  generation = 0;
+  socketOpenTimeout;
+  authenticationTimeout;
+  tokenTimeoutMs = 15e3;
+  socketOpenTimeoutMs = 15e3;
+  authenticationTimeoutMs = 15e3;
+  joinTimeoutMs = 15e3;
   constructor(opts) {
-    super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3);
+    super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
+  }
+  setState(current) {
+    if (this.state === current) return;
+    let previous = this.state;
+    this.state = current, this.emit("stateChange", { previous, current, generation: this.generation });
   }
   connect() {
     if (this.isConnected())
       throw new Error("Client is already connected");
-    this.wasCloseCalled = !1, this.didConnectAnonymously = void 0;
+    this.wasCloseCalled = !1, this.didConnectAnonymously = void 0, this.generation++, this.setState("connecting");
     let socket = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
     this.socket = socket, socket.onmessage = (e) => {
       this.socket === socket && this.onSocketMessage(e);
@@ -321,10 +334,12 @@ var Client = class extends EventEmitter {
       this.socket === socket && this.onSocketOpen(e);
     }, socket.onerror = (e) => {
       this.socket === socket && this.onSocketError(e);
-    };
+    }, this.socketOpenTimeout = setTimeout(() => {
+      this.socket === socket && socket.readyState !== WebSocket.OPEN && this.requestReconnect("WebSocket open timeout exceeded");
+    }, this.socketOpenTimeoutMs), this.socketOpenTimeout.unref?.();
   }
   close() {
-    this.wasCloseCalled = !0, this.keepalive.cancelReconnect?.(), this.closeSocket();
+    this.wasCloseCalled = !0, this.setState("closing"), this.keepalive.cancelReconnect?.(), this.closeSocket();
   }
   reconnect(reason = "reconnect called") {
     return this.reconnectPromise ? this.reconnectPromise : (this.reconnectPromise = this.performReconnect(reason).finally(() => {
@@ -334,7 +349,7 @@ var Client = class extends EventEmitter {
   async performReconnect(reason) {
     if (this.keepalive.reconnectTimeout)
       throw new Error("Cannot reconnect while already reconnecting");
-    this.closeSocket();
+    this.closeSocket(), this.setState("reconnecting");
     let reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4), hasSettled = !1, resolve, reject, promise = new Promise((res, rej) => {
       resolve = res, reject = rej;
     });
@@ -354,7 +369,7 @@ var Client = class extends EventEmitter {
     }
   }
   closeSocket() {
-    this.stopKeepalive(), this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED && this.socket.close();
+    this.stopKeepalive(), clearTimeout(this.socketOpenTimeout), clearTimeout(this.authenticationTimeout), this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED && this.socket.close();
   }
   requestReconnect(reason) {
     this.reconnect(reason).catch((err) => {
@@ -366,20 +381,32 @@ var Client = class extends EventEmitter {
 `).forEach((line) => this.onIrcLine(line));
   }
   onSocketClose(event) {
-    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
+    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
       reason: event.reason,
       code: event.code,
       wasCloseCalled: this.wasCloseCalled
     });
   }
   async onSocketOpen(event) {
-    this.keepalive.reconnectAttempts = 0;
+    clearTimeout(this.socketOpenTimeout), this.setState("authenticating"), this.keepalive.reconnectAttempts = 0;
     let token = "schmoopiie", isAnon = this.identity.isAnonymous();
     if (!isAnon) {
-      let tokenValue = await this.identity.getToken();
+      let tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, "Token resolution timeout exceeded");
       tokenValue ? token = `oauth:${tokenValue}` : isAnon = !0;
     }
-    this.didConnectAnonymously = isAnon, this.sendIrc({ command: "CAP REQ", params: ["twitch.tv/commands", "twitch.tv/tags"] }), this.sendIrc({ command: "PASS", params: [token] }), this.sendIrc({ command: "NICK", params: [isAnon ? "justinfan123456" : "justinfan"] });
+    this.didConnectAnonymously = isAnon, this.sendIrc({ command: "CAP REQ", params: ["twitch.tv/commands", "twitch.tv/tags"] }), this.sendIrc({ command: "PASS", params: [token] }), this.sendIrc({ command: "NICK", params: [isAnon ? "justinfan123456" : "justinfan"] }), this.authenticationTimeout = setTimeout(() => {
+      this.requestReconnect("IRC authentication timeout exceeded");
+    }, this.authenticationTimeoutMs), this.authenticationTimeout.unref?.();
+  }
+  withTimeout(promise, timeoutMs, message) {
+    return new Promise((resolve, reject) => {
+      let timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+      timeout.unref?.(), promise.then((value) => {
+        clearTimeout(timeout), resolve(value);
+      }, (error) => {
+        clearTimeout(timeout), reject(error);
+      });
+    });
   }
   onSocketError(event) {
     this.emit("socketError", event);
@@ -1071,7 +1098,7 @@ var Client = class extends EventEmitter {
       }
   }
   handle376(ircMessage) {
-    this.identity.name = ircMessage.params[0], this.startKeepalive(), this.emit("connect"), this.joinPendingChannels();
+    clearTimeout(this.authenticationTimeout), this.identity.name = ircMessage.params[0], this.setState("connected"), this.startKeepalive(), this.emit("connect"), this.joinPendingChannels();
   }
   isConnected() {
     return !!this.socket && this.socket.readyState === WebSocket.OPEN;
@@ -1091,10 +1118,11 @@ var Client = class extends EventEmitter {
     this.send(result);
   }
   async join(channelName) {
+    this.setState("joining");
     let channel = typeof channelName == "string" ? Channel.toIrc(channelName) : channelName.toString(), responder = this.waitForCommand(
       this.didConnectAnonymously ? "JOIN" : "USERSTATE",
       (m) => m.prefix.nick ? m.prefix.nick === this.identity.name : !0,
-      { channelHint: channel }
+      { channelHint: channel, timeoutMs: this.joinTimeoutMs }
     );
     this.sendIrc({ command: "JOIN", channel }), await responder;
   }
@@ -1157,6 +1185,7 @@ var Client = class extends EventEmitter {
         let newError = new Error("Failed to join channel", { cause: err });
         this.emit("error", newError);
       }
+    this.isConnected() && this.setState("ready");
   }
   waitForCommand(command, filterCallback, opts) {
     return new Promise((resolve, reject) => {
