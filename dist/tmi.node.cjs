@@ -391,6 +391,9 @@ var ConnectionClosedError = class extends Error {
   commandTimeoutMaxMs = 15e3;
   commandTimeoutMarginMs = 1e3;
   smoothedRttMs;
+  stateChangedAt = Date.now();
+  connectedAt;
+  lastInboundAt;
   pendingWaitCancellations = /* @__PURE__ */ new Set();
   terminalAuthenticationFailure = !1;
   constructor(opts) {
@@ -399,9 +402,22 @@ var ConnectionClosedError = class extends Error {
   setState(current) {
     if (this.state === current) return;
     let previous = this.state;
-    this.state = current, this.emit("stateChange", { previous, current, generation: this.generation }), clearTimeout(this.reconnectStableTimer), current === "ready" && (this.reconnectStableTimer = setTimeout(() => {
+    this.state = current, this.stateChangedAt = Date.now(), this.emit("stateChange", { previous, current, generation: this.generation }), clearTimeout(this.reconnectStableTimer), current === "ready" && (this.reconnectStableTimer = setTimeout(() => {
       this.state === "ready" && (this.keepalive.reconnectAttempts = 0);
     }, this.reconnectStableResetMs), this.reconnectStableTimer.unref?.());
+  }
+  get connectionStatus() {
+    return Object.freeze({
+      generation: this.generation,
+      state: this.state,
+      stateChangedAt: this.stateChangedAt,
+      connectedAt: this.connectedAt,
+      lastInboundAt: this.lastInboundAt,
+      lastPingSentAt: this.keepalive.lastPingSent,
+      lastPongReceivedAt: this.keepalive.lastPongReceivedAt,
+      latencyMs: this.keepalive.latencyMs,
+      reconnectAttempts: this.keepalive.reconnectAttempts
+    });
   }
   connect() {
     if (this.isConnected())
@@ -452,7 +468,10 @@ var ConnectionClosedError = class extends Error {
     }, reconnectWaitTime), this.emit("reconnecting", {
       attempts: this.keepalive.reconnectAttempts,
       waitTime: reconnectWaitTime,
-      reason
+      reason,
+      generation: this.generation,
+      state: this.state,
+      scheduledAt: Date.now() + reconnectWaitTime
     });
     try {
       await promise;
@@ -480,7 +499,7 @@ var ConnectionClosedError = class extends Error {
     });
   }
   onSocketMessage(event) {
-    event.data.trim().split(`\r
+    this.lastInboundAt = Date.now(), event.data.trim().split(`\r
 `).forEach((line) => {
       try {
         this.onIrcLine(line) || this.emit("error", new ProtocolError("Unable to parse IRC line", line));
@@ -493,7 +512,11 @@ var ConnectionClosedError = class extends Error {
     clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation)), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
       reason: event.reason,
       code: event.code,
-      wasCloseCalled: this.wasCloseCalled
+      wasCloseCalled: this.wasCloseCalled,
+      wasClean: event.wasClean,
+      generation: this.generation,
+      state: this.state,
+      lastInboundAt: this.lastInboundAt
     });
   }
   cancelPendingWaits(error) {
@@ -600,7 +623,11 @@ var ConnectionClosedError = class extends Error {
   handlePONG(ircMessage) {
     if (clearTimeout(this.keepalive.pingTimeout), this.keepalive.pingTimeout = void 0, this.keepalive.lastPongReceivedAt = Date.now(), this.keepalive.lastPingSent === void 0)
       throw new Error("Received PONG without having sent a PING");
-    this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent, this.smoothedRttMs = this.smoothedRttMs === void 0 ? this.keepalive.latencyMs : this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2, this.emit("pong");
+    this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent, this.smoothedRttMs = this.smoothedRttMs === void 0 ? this.keepalive.latencyMs : this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2, this.emit("pong", {
+      generation: this.generation,
+      latencyMs: this.keepalive.latencyMs,
+      receivedAt: this.keepalive.lastPongReceivedAt
+    });
   }
   handlePRIVMSG({ tags, prefix, channel: channelString, params }) {
     let channel = this.getChannelById(tags.roomId) ?? this.getChannelPlaceholder(tags.roomId, channelString), text = params[0], isAction = text.startsWith(ACTION_MESSAGE_PREFIX) && text.endsWith(ACTION_MESSAGE_SUFFIX);
@@ -1217,7 +1244,7 @@ var ConnectionClosedError = class extends Error {
       }
   }
   handle376(ircMessage) {
-    clearTimeout(this.authenticationTimeout), this.identity.name = ircMessage.params[0], this.setState("connected"), this.startKeepalive(), this.emit("connect"), this.joinPendingChannels();
+    clearTimeout(this.authenticationTimeout), this.identity.name = ircMessage.params[0], this.connectedAt = Date.now(), this.setState("connected"), this.startKeepalive(), this.emit("connect", { generation: this.generation, state: this.state, connectedAt: this.connectedAt }), this.joinPendingChannels();
   }
   isConnected() {
     return !!this.socket && this.socket.readyState === WebSocket.OPEN;

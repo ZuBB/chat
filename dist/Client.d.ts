@@ -31,19 +31,34 @@ export interface ClientOptions {
     joinDelayMs: number;
 }
 export type ConnectionEvents = {
-    connect: void;
+    connect: {
+        generation: number;
+        state: ConnectionState;
+        connectedAt: number;
+    };
     close: {
         reason: string;
         code: number;
         wasCloseCalled: boolean;
+        wasClean?: boolean;
+        generation: number;
+        state: ConnectionState;
+        lastInboundAt?: number;
     };
     socketError: Event;
     reconnecting: {
         attempts: number;
         waitTime: number;
         reason: string;
+        generation: number;
+        state: ConnectionState;
+        scheduledAt: number;
     };
-    pong: void;
+    pong: {
+        generation: number;
+        latencyMs: number;
+        receivedAt: number;
+    };
     stateChange: {
         previous: ConnectionState;
         current: ConnectionState;
@@ -51,6 +66,17 @@ export type ConnectionEvents = {
     };
 };
 export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
+export interface ConnectionStatus {
+    readonly generation: number;
+    readonly state: ConnectionState;
+    readonly stateChangedAt: number;
+    readonly connectedAt?: number;
+    readonly lastInboundAt?: number;
+    readonly lastPingSentAt?: number;
+    readonly lastPongReceivedAt?: number;
+    readonly latencyMs?: number;
+    readonly reconnectAttempts: number;
+}
 export declare class ConnectionClosedError extends Error {
     readonly code: number;
     readonly reason: string;
@@ -165,10 +191,14 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private commandTimeoutMaxMs;
     private commandTimeoutMarginMs;
     private smoothedRttMs?;
+    private stateChangedAt;
+    private connectedAt?;
+    private lastInboundAt?;
     private pendingWaitCancellations;
     private terminalAuthenticationFailure;
     constructor(opts?: Partial<ClientOptions>);
     private setState;
+    get connectionStatus(): ConnectionStatus;
     connect(): void;
     close(): void;
     reconnect(reason?: string): Promise<void>;

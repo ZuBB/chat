@@ -581,6 +581,9 @@ var Client = class extends EventEmitter {
   commandTimeoutMaxMs = 15e3;
   commandTimeoutMarginMs = 1e3;
   smoothedRttMs;
+  stateChangedAt = Date.now();
+  connectedAt;
+  lastInboundAt;
   pendingWaitCancellations = /* @__PURE__ */ new Set();
   terminalAuthenticationFailure = false;
   constructor(opts) {
@@ -619,6 +622,7 @@ var Client = class extends EventEmitter {
     if (this.state === current) return;
     const previous = this.state;
     this.state = current;
+    this.stateChangedAt = Date.now();
     this.emit("stateChange", { previous, current, generation: this.generation });
     clearTimeout(this.reconnectStableTimer);
     if (current === "ready") {
@@ -627,6 +631,19 @@ var Client = class extends EventEmitter {
       }, this.reconnectStableResetMs);
       this.reconnectStableTimer.unref?.();
     }
+  }
+  get connectionStatus() {
+    return Object.freeze({
+      generation: this.generation,
+      state: this.state,
+      stateChangedAt: this.stateChangedAt,
+      connectedAt: this.connectedAt,
+      lastInboundAt: this.lastInboundAt,
+      lastPingSentAt: this.keepalive.lastPingSent,
+      lastPongReceivedAt: this.keepalive.lastPongReceivedAt,
+      latencyMs: this.keepalive.latencyMs,
+      reconnectAttempts: this.keepalive.reconnectAttempts
+    });
   }
   connect() {
     if (this.isConnected()) {
@@ -723,7 +740,10 @@ var Client = class extends EventEmitter {
     this.emit("reconnecting", {
       attempts: this.keepalive.reconnectAttempts,
       waitTime: reconnectWaitTime,
-      reason
+      reason,
+      generation: this.generation,
+      state: this.state,
+      scheduledAt: Date.now() + reconnectWaitTime
     });
     try {
       await promise;
@@ -768,6 +788,7 @@ var Client = class extends EventEmitter {
     });
   }
   onSocketMessage(event) {
+    this.lastInboundAt = Date.now();
     event.data.trim().split("\r\n").forEach((line) => {
       try {
         if (!this.onIrcLine(line)) {
@@ -790,7 +811,11 @@ var Client = class extends EventEmitter {
     this.emit("close", {
       reason: event.reason,
       code: event.code,
-      wasCloseCalled: this.wasCloseCalled
+      wasCloseCalled: this.wasCloseCalled,
+      wasClean: event.wasClean,
+      generation: this.generation,
+      state: this.state,
+      lastInboundAt: this.lastInboundAt
     });
   }
   cancelPendingWaits(error) {
@@ -931,7 +956,11 @@ var Client = class extends EventEmitter {
     }
     this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent;
     this.smoothedRttMs = this.smoothedRttMs === void 0 ? this.keepalive.latencyMs : this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2;
-    this.emit("pong");
+    this.emit("pong", {
+      generation: this.generation,
+      latencyMs: this.keepalive.latencyMs,
+      receivedAt: this.keepalive.lastPongReceivedAt
+    });
   }
   handlePRIVMSG({ tags, prefix, channel: channelString, params }) {
     const channel = this.getChannelById(tags.roomId) ?? this.getChannelPlaceholder(tags.roomId, channelString);
@@ -1633,9 +1662,10 @@ var Client = class extends EventEmitter {
   handle376(ircMessage) {
     clearTimeout(this.authenticationTimeout);
     this.identity.name = ircMessage.params[0];
+    this.connectedAt = Date.now();
     this.setState("connected");
     this.startKeepalive();
-    this.emit("connect");
+    this.emit("connect", { generation: this.generation, state: this.state, connectedAt: this.connectedAt });
     this.joinPendingChannels();
   }
   isConnected() {

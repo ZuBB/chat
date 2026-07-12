@@ -63,3 +63,7 @@ After the final implementation commit, run the complete Node suite and a Bun con
 - Recovery continues indefinitely for transient network failures.
 - Invalid credentials do not enter an aggressive retry loop.
 - No `fishingfarm` changes are part of this series.
+
+## Implemented result
+
+The ordered work was completed as independent commits. The transport now detects half-open connections, bounds setup phases, cancels generation-bound waits, isolates stale sockets, classifies authentication failures, awaits authenticated recovery, applies stable jittered backoff, uses adaptive acknowledgement deadlines, contains per-line protocol failures, and exposes structured diagnostics.
