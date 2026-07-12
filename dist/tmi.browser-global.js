@@ -24,6 +24,7 @@ var tmi = (() => {
     Channel: () => Channel,
     ChannelPlaceholder: () => ChannelPlaceholder,
     Client: () => Client,
+    ConnectionClosedError: () => ConnectionClosedError,
     default: () => src_default,
     parseTag: () => parseTag2
   });
@@ -533,6 +534,18 @@ var tmi = (() => {
       type: tags.userType
     };
   }
+  var ConnectionClosedError = class extends Error {
+    constructor(code, reason, generation) {
+      super(`Connection closed${reason ? `: ${reason}` : ""} (code ${code})`);
+      this.code = code;
+      this.reason = reason;
+      this.generation = generation;
+      this.name = "ConnectionClosedError";
+    }
+    code;
+    reason;
+    generation;
+  };
   var Client = class extends EventEmitter {
     socket = void 0;
     keepalive = {
@@ -558,6 +571,7 @@ var tmi = (() => {
     socketOpenTimeoutMs = 15e3;
     authenticationTimeoutMs = 15e3;
     joinTimeoutMs = 15e3;
+    pendingWaitCancellations = /* @__PURE__ */ new Set();
     constructor(opts) {
       super();
       this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -698,6 +712,7 @@ var tmi = (() => {
       clearInterval(this.keepalive.pingInterval);
       clearTimeout(this.keepalive.pingTimeout);
       this.clearChannels();
+      this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation));
       if (this.wasCloseCalled) this.setState("disconnected");
       if (!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
         this.requestReconnect("Socket was closed unexpectedly");
@@ -707,6 +722,9 @@ var tmi = (() => {
         code: event.code,
         wasCloseCalled: this.wasCloseCalled
       });
+    }
+    cancelPendingWaits(error) {
+      for (const cancel of [...this.pendingWaitCancellations]) cancel(error);
     }
     async onSocketOpen(event) {
       clearTimeout(this.socketOpenTimeout);
@@ -1650,6 +1668,7 @@ var tmi = (() => {
     }
     waitForCommand(command, filterCallback, opts) {
       return new Promise((resolve, reject) => {
+        const generation = this.generation;
         const failOnDrop = opts?.failOnDrop ?? true;
         const timeoutMs = opts?.timeoutMs ?? Math.max(1e3, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2));
         const channelHint = opts?.channelHint;
@@ -1672,6 +1691,13 @@ var tmi = (() => {
           if (failOnDrop) {
             this.off("messageDropped", dropListener);
           }
+          this.pendingWaitCancellations.delete(cancelOnClose);
+        };
+        const cancelOnClose = (error) => {
+          if (error.generation !== generation) return;
+          stop();
+          clearTimeout(timeout);
+          reject(error);
         };
         const timeout = setTimeout(() => {
           stop();
@@ -1685,6 +1711,7 @@ var tmi = (() => {
           timeout.unref?.();
         }
         this.on("ircMessage", commandListener);
+        this.pendingWaitCancellations.add(cancelOnClose);
         if (failOnDrop) {
           this.on("messageDropped", dropListener);
         }

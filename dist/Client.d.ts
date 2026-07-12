@@ -42,6 +42,12 @@ export type ConnectionEvents = {
     };
 };
 export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
+export declare class ConnectionClosedError extends Error {
+    readonly code: number;
+    readonly reason: string;
+    readonly generation: number;
+    constructor(code: number, reason: string, generation: number);
+}
 export type OtherEvents = {
     ircMessage: [ircMessage: IrcMessage];
     error: [error: Error];
@@ -124,6 +130,7 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private socketOpenTimeoutMs;
     private authenticationTimeoutMs;
     private joinTimeoutMs;
+    private pendingWaitCancellations;
     constructor(opts?: Partial<ClientOptions>);
     private setState;
     connect(): void;
@@ -134,6 +141,7 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private requestReconnect;
     private onSocketMessage;
     private onSocketClose;
+    private cancelPendingWaits;
     private onSocketOpen;
     private withTimeout;
     private onSocketError;

@@ -20,6 +20,7 @@ __export(src_exports, {
   Channel: () => Channel,
   ChannelPlaceholder: () => ChannelPlaceholder,
   Client: () => Client,
+  ConnectionClosedError: () => ConnectionClosedError,
   default: () => src_default,
   parseTag: () => parseTag
 });
@@ -315,7 +316,18 @@ function getUser(tags) {
     type: tags.userType
   };
 }
-var Client = class extends EventEmitter {
+var ConnectionClosedError = class extends Error {
+  constructor(code, reason, generation) {
+    super(`Connection closed${reason ? `: ${reason}` : ""} (code ${code})`);
+    this.code = code;
+    this.reason = reason;
+    this.generation = generation;
+    this.name = "ConnectionClosedError";
+  }
+  code;
+  reason;
+  generation;
+}, Client = class extends EventEmitter {
   socket = void 0;
   keepalive = {
     maxWaitTimeoutMs: 15e3,
@@ -340,6 +352,7 @@ var Client = class extends EventEmitter {
   socketOpenTimeoutMs = 15e3;
   authenticationTimeoutMs = 15e3;
   joinTimeoutMs = 15e3;
+  pendingWaitCancellations = /* @__PURE__ */ new Set();
   constructor(opts) {
     super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
   }
@@ -408,11 +421,14 @@ var Client = class extends EventEmitter {
 `).forEach((line) => this.onIrcLine(line));
   }
   onSocketClose(event) {
-    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
+    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation)), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
       reason: event.reason,
       code: event.code,
       wasCloseCalled: this.wasCloseCalled
     });
+  }
+  cancelPendingWaits(error) {
+    for (let cancel of [...this.pendingWaitCancellations]) cancel(error);
   }
   async onSocketOpen(event) {
     clearTimeout(this.socketOpenTimeout), this.setState("authenticating"), this.keepalive.reconnectAttempts = 0;
@@ -1216,12 +1232,14 @@ var Client = class extends EventEmitter {
   }
   waitForCommand(command, filterCallback, opts) {
     return new Promise((resolve, reject) => {
-      let failOnDrop = opts?.failOnDrop ?? !0, timeoutMs = opts?.timeoutMs ?? Math.max(1e3, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2)), channelHint = opts?.channelHint, commandListener = (ircMessage) => {
+      let generation = this.generation, failOnDrop = opts?.failOnDrop ?? !0, timeoutMs = opts?.timeoutMs ?? Math.max(1e3, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2)), channelHint = opts?.channelHint, commandListener = (ircMessage) => {
         ircMessage.command === command && (!channelHint || ircMessage.channel === channelHint) && (!filterCallback || filterCallback(ircMessage)) && (stop(), clearTimeout(timeout), resolve(ircMessage));
       }, dropListener = (event) => {
         channelHint && event.channel.toString() !== channelHint || (stop(), reject(new Error(`Message dropped: ${event.reason}`, { cause: event })));
       }, stop = () => {
-        this.off("ircMessage", commandListener), failOnDrop && this.off("messageDropped", dropListener);
+        this.off("ircMessage", commandListener), failOnDrop && this.off("messageDropped", dropListener), this.pendingWaitCancellations.delete(cancelOnClose);
+      }, cancelOnClose = (error) => {
+        error.generation === generation && (stop(), clearTimeout(timeout), reject(error));
       }, timeout = setTimeout(() => {
         stop();
         let err = new Error(
@@ -1230,7 +1248,7 @@ var Client = class extends EventEmitter {
         );
         reject(err);
       }, timeoutMs);
-      typeof timeout != "number" && timeout && timeout.unref?.(), this.on("ircMessage", commandListener), failOnDrop && this.on("messageDropped", dropListener);
+      typeof timeout != "number" && timeout && timeout.unref?.(), this.on("ircMessage", commandListener), this.pendingWaitCancellations.add(cancelOnClose), failOnDrop && this.on("messageDropped", dropListener);
     });
   }
 };
@@ -1245,6 +1263,7 @@ var src_default = {
   Channel,
   ChannelPlaceholder,
   Client,
+  ConnectionClosedError,
   parseTag
 });
 //# sourceMappingURL=tmi.node.cjs.map
