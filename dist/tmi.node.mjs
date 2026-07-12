@@ -381,7 +381,9 @@ var ConnectionClosedError = class extends Error {
     this.keepalive.cancelReconnect = () => {
       this.keepalive.reconnectTimeout && (clearTimeout(this.keepalive.reconnectTimeout), this.keepalive.reconnectTimeout = void 0), hasSettled || (hasSettled = !0, reject(new Error("Reconnect cancelled")));
     }, this.keepalive.reconnectTimeout = setTimeout(() => {
-      this.keepalive.cancelReconnect = void 0, this.keepalive.reconnectTimeout = void 0, hasSettled || (hasSettled = !0, this.connect(), resolve());
+      this.keepalive.reconnectTimeout = void 0, hasSettled || (this.connect(), this.waitForState("connected").then(() => {
+        hasSettled || (hasSettled = !0, this.keepalive.cancelReconnect = void 0, resolve());
+      }, reject));
     }, reconnectWaitTime), this.emit("reconnecting", {
       attempts: this.keepalive.reconnectAttempts,
       waitTime: reconnectWaitTime,
@@ -392,6 +394,17 @@ var ConnectionClosedError = class extends Error {
     } catch (err) {
       throw this.keepalive.reconnectTimeout && clearTimeout(this.keepalive.reconnectTimeout), this.keepalive.cancelReconnect = void 0, this.keepalive.reconnectTimeout = void 0, err;
     }
+  }
+  waitForState(target) {
+    return this.state === target || target === "connected" && (this.state === "joining" || this.state === "ready") ? Promise.resolve() : new Promise((resolve) => {
+      let listener = ({ current }) => {
+        (current === target || target === "connected" && (current === "joining" || current === "ready")) && (this.off("stateChange", listener), resolve());
+      };
+      this.on("stateChange", listener);
+    });
+  }
+  waitUntilReady() {
+    return this.waitForState("ready");
   }
   closeSocket() {
     this.stopKeepalive(), clearTimeout(this.socketOpenTimeout), clearTimeout(this.authenticationTimeout), this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED && this.socket.close();

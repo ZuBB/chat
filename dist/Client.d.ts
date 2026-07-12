@@ -142,6 +142,8 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     close(): void;
     reconnect(reason?: string): Promise<void>;
     private performReconnect;
+    private waitForState;
+    waitUntilReady(): Promise<void>;
     private closeSocket;
     private requestReconnect;
     private onSocketMessage;

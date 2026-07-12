@@ -687,12 +687,16 @@ var tmi = (() => {
         }
       };
       this.keepalive.reconnectTimeout = setTimeout(() => {
-        this.keepalive.cancelReconnect = void 0;
         this.keepalive.reconnectTimeout = void 0;
         if (!hasSettled) {
-          hasSettled = true;
           this.connect();
-          resolve();
+          void this.waitForState("connected").then(() => {
+            if (!hasSettled) {
+              hasSettled = true;
+              this.keepalive.cancelReconnect = void 0;
+              resolve();
+            }
+          }, reject);
         }
       }, reconnectWaitTime);
       this.emit("reconnecting", {
@@ -710,6 +714,23 @@ var tmi = (() => {
         this.keepalive.reconnectTimeout = void 0;
         throw err;
       }
+    }
+    waitForState(target) {
+      if (this.state === target || target === "connected" && (this.state === "joining" || this.state === "ready")) {
+        return Promise.resolve();
+      }
+      return new Promise((resolve) => {
+        const listener = ({ current }) => {
+          if (current === target || target === "connected" && (current === "joining" || current === "ready")) {
+            this.off("stateChange", listener);
+            resolve();
+          }
+        };
+        this.on("stateChange", listener);
+      });
+    }
+    waitUntilReady() {
+      return this.waitForState("ready");
     }
     closeSocket() {
       this.stopKeepalive();
