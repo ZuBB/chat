@@ -48,6 +48,10 @@ export declare class ConnectionClosedError extends Error {
     readonly generation: number;
     constructor(code: number, reason: string, generation: number);
 }
+export declare class AuthenticationError extends Error {
+    readonly transient: boolean;
+    constructor(message: string, transient: boolean, options?: ErrorOptions);
+}
 export type OtherEvents = {
     ircMessage: [ircMessage: IrcMessage];
     error: [error: Error];
@@ -131,6 +135,7 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private authenticationTimeoutMs;
     private joinTimeoutMs;
     private pendingWaitCancellations;
+    private terminalAuthenticationFailure;
     constructor(opts?: Partial<ClientOptions>);
     private setState;
     connect(): void;

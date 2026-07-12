@@ -299,6 +299,13 @@ var ConnectionClosedError = class extends Error {
   code;
   reason;
   generation;
+}, AuthenticationError = class extends Error {
+  constructor(message, transient, options) {
+    super(message, options);
+    this.transient = transient;
+    this.name = "AuthenticationError";
+  }
+  transient;
 }, Client = class extends EventEmitter {
   socket = void 0;
   keepalive = {
@@ -325,6 +332,7 @@ var ConnectionClosedError = class extends Error {
   authenticationTimeoutMs = 15e3;
   joinTimeoutMs = 15e3;
   pendingWaitCancellations = /* @__PURE__ */ new Set();
+  terminalAuthenticationFailure = !1;
   constructor(opts) {
     super(), this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => (p.add(Channel.toLogin(n)), p), /* @__PURE__ */ new Set()), opts?.token && this.identity.setToken(opts.token), opts?.joinDelayMs !== void 0 && (this.pendingChannelJoinDelayMs = opts.joinDelayMs), opts?.pingIntervalMs !== void 0 && (this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3), opts?.pingTimeoutMs !== void 0 && (this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3), this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs, this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs, this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs, this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
   }
@@ -336,7 +344,7 @@ var ConnectionClosedError = class extends Error {
   connect() {
     if (this.isConnected())
       throw new Error("Client is already connected");
-    this.wasCloseCalled = !1, this.didConnectAnonymously = void 0, this.generation++, this.setState("connecting");
+    this.wasCloseCalled = !1, this.terminalAuthenticationFailure = !1, this.didConnectAnonymously = void 0, this.generation++, this.setState("connecting");
     let socket = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
     this.socket = socket, socket.onmessage = (e) => {
       this.socket === socket && this.onSocketMessage(e);
@@ -344,7 +352,10 @@ var ConnectionClosedError = class extends Error {
       this.socket === socket && this.onSocketClose(e);
     }, socket.onopen = (e) => {
       this.socket === socket && this.onSocketOpen(socket, e).catch((error) => {
-        this.socket === socket && (this.emit("error", error), this.requestReconnect("Connection setup failed"));
+        if (this.socket === socket) {
+          let authenticationError = error instanceof AuthenticationError ? error : new AuthenticationError("Failed to obtain an IRC authentication token", !0, { cause: error });
+          this.emit("error", authenticationError), this.requestReconnect("Connection setup failed");
+        }
       });
     }, socket.onerror = (e) => {
       this.socket === socket && this.onSocketError(e);
@@ -395,7 +406,7 @@ var ConnectionClosedError = class extends Error {
 `).forEach((line) => this.onIrcLine(line));
   }
   onSocketClose(event) {
-    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation)), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
+    clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation)), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
       reason: event.reason,
       code: event.code,
       wasCloseCalled: this.wasCloseCalled
@@ -408,7 +419,11 @@ var ConnectionClosedError = class extends Error {
     clearTimeout(this.socketOpenTimeout), this.setState("authenticating"), this.keepalive.reconnectAttempts = 0;
     let token = "schmoopiie", isAnon = this.identity.isAnonymous();
     if (!isAnon) {
-      let tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, "Token resolution timeout exceeded");
+      let tokenValue = await this.withTimeout(
+        this.identity.getToken(),
+        this.tokenTimeoutMs,
+        new AuthenticationError("IRC authentication token resolution timed out", !0)
+      );
       if (this.socket !== socket) return;
       tokenValue ? token = `oauth:${tokenValue}` : isAnon = !0;
     }
@@ -416,13 +431,13 @@ var ConnectionClosedError = class extends Error {
       this.requestReconnect("IRC authentication timeout exceeded");
     }, this.authenticationTimeoutMs), this.authenticationTimeout.unref?.());
   }
-  withTimeout(promise, timeoutMs, message) {
+  withTimeout(promise, timeoutMs, error) {
     return new Promise((resolve, reject) => {
-      let timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+      let timeout = setTimeout(() => reject(error), timeoutMs);
       timeout.unref?.(), promise.then((value) => {
         clearTimeout(timeout), resolve(value);
-      }, (error) => {
-        clearTimeout(timeout), reject(error);
+      }, (error2) => {
+        clearTimeout(timeout), reject(error2);
       });
     });
   }
@@ -981,12 +996,14 @@ var ConnectionClosedError = class extends Error {
     let { msgId } = tags;
     if (!msgId) {
       let message = params[1];
-      switch (this.close(), message) {
+      switch (message) {
         case "Login authentication failed":
+          this.terminalAuthenticationFailure = !0, this.emit("error", new AuthenticationError(message, !1)), this.closeSocket();
           break;
         case "Improperly formatted auth":
-          let error = new Error(`Catatrophic error: ${message}`);
-          this.emit("error", error);
+          this.terminalAuthenticationFailure = !0;
+          let error = new AuthenticationError(message, !1);
+          this.emit("error", error), this.closeSocket();
           break;
       }
       return;
@@ -1234,6 +1251,7 @@ var src_default = {
   parseTag
 };
 export {
+  AuthenticationError,
   Channel,
   ChannelPlaceholder,
   Client,

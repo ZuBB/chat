@@ -21,6 +21,7 @@ var tmi = (() => {
   // src/index.ts
   var src_exports = {};
   __export(src_exports, {
+    AuthenticationError: () => AuthenticationError,
     Channel: () => Channel,
     ChannelPlaceholder: () => ChannelPlaceholder,
     Client: () => Client,
@@ -546,6 +547,14 @@ var tmi = (() => {
     reason;
     generation;
   };
+  var AuthenticationError = class extends Error {
+    constructor(message, transient, options) {
+      super(message, options);
+      this.transient = transient;
+      this.name = "AuthenticationError";
+    }
+    transient;
+  };
   var Client = class extends EventEmitter {
     socket = void 0;
     keepalive = {
@@ -572,6 +581,7 @@ var tmi = (() => {
     authenticationTimeoutMs = 15e3;
     joinTimeoutMs = 15e3;
     pendingWaitCancellations = /* @__PURE__ */ new Set();
+    terminalAuthenticationFailure = false;
     constructor(opts) {
       super();
       this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -606,6 +616,7 @@ var tmi = (() => {
         throw new Error("Client is already connected");
       }
       this.wasCloseCalled = false;
+      this.terminalAuthenticationFailure = false;
       this.didConnectAnonymously = void 0;
       this.generation++;
       this.setState("connecting");
@@ -621,7 +632,8 @@ var tmi = (() => {
         if (this.socket === socket) {
           void this.onSocketOpen(socket, e).catch((error) => {
             if (this.socket === socket) {
-              this.emit("error", error);
+              const authenticationError = error instanceof AuthenticationError ? error : new AuthenticationError("Failed to obtain an IRC authentication token", true, { cause: error });
+              this.emit("error", authenticationError);
               this.requestReconnect("Connection setup failed");
             }
           });
@@ -721,7 +733,7 @@ var tmi = (() => {
       this.clearChannels();
       this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation));
       if (this.wasCloseCalled) this.setState("disconnected");
-      if (!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
+      if (!this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect) {
         this.requestReconnect("Socket was closed unexpectedly");
       }
       this.emit("close", {
@@ -740,7 +752,11 @@ var tmi = (() => {
       let token = "schmoopiie";
       let isAnon = this.identity.isAnonymous();
       if (!isAnon) {
-        const tokenValue = await this.withTimeout(this.identity.getToken(), this.tokenTimeoutMs, "Token resolution timeout exceeded");
+        const tokenValue = await this.withTimeout(
+          this.identity.getToken(),
+          this.tokenTimeoutMs,
+          new AuthenticationError("IRC authentication token resolution timed out", true)
+        );
         if (this.socket !== socket) return;
         if (tokenValue) {
           token = `oauth:${tokenValue}`;
@@ -758,16 +774,16 @@ var tmi = (() => {
       }, this.authenticationTimeoutMs);
       this.authenticationTimeout.unref?.();
     }
-    withTimeout(promise, timeoutMs, message) {
+    withTimeout(promise, timeoutMs, error) {
       return new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error(message)), timeoutMs);
+        const timeout = setTimeout(() => reject(error), timeoutMs);
         timeout.unref?.();
         promise.then((value) => {
           clearTimeout(timeout);
           resolve(value);
-        }, (error) => {
+        }, (error2) => {
           clearTimeout(timeout);
-          reject(error);
+          reject(error2);
         });
       });
     }
@@ -1403,13 +1419,17 @@ var tmi = (() => {
       const { msgId } = tags;
       if (!msgId) {
         const message = params[1];
-        this.close();
         switch (message) {
           case "Login authentication failed":
+            this.terminalAuthenticationFailure = true;
+            this.emit("error", new AuthenticationError(message, false));
+            this.closeSocket();
             break;
           case "Improperly formatted auth":
-            const error = new Error(`Catatrophic error: ${message}`);
+            this.terminalAuthenticationFailure = true;
+            const error = new AuthenticationError(message, false);
             this.emit("error", error);
+            this.closeSocket();
             break;
         }
         return;
