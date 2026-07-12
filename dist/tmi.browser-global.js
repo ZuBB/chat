@@ -27,6 +27,7 @@ var tmi = (() => {
     Client: () => Client,
     CommandTimeoutError: () => CommandTimeoutError,
     ConnectionClosedError: () => ConnectionClosedError,
+    ProtocolError: () => ProtocolError,
     default: () => src_default,
     parseTag: () => parseTag2
   });
@@ -570,6 +571,14 @@ var tmi = (() => {
     generation;
     timeoutMs;
   };
+  var ProtocolError = class extends Error {
+    line;
+    constructor(message, line, options) {
+      super(message, options);
+      this.name = "ProtocolError";
+      this.line = line.slice(0, 200);
+    }
+  };
   var Client = class extends EventEmitter {
     socket = void 0;
     keepalive = {
@@ -793,7 +802,15 @@ var tmi = (() => {
       });
     }
     onSocketMessage(event) {
-      event.data.trim().split("\r\n").forEach((line) => this.onIrcLine(line));
+      event.data.trim().split("\r\n").forEach((line) => {
+        try {
+          if (!this.onIrcLine(line)) {
+            this.emit("error", new ProtocolError("Unable to parse IRC line", line));
+          }
+        } catch (error) {
+          this.emit("error", error instanceof ProtocolError ? error : new ProtocolError("IRC message handler failed", line, { cause: error }));
+        }
+      });
     }
     onSocketClose(event) {
       clearInterval(this.keepalive.pingInterval);
@@ -881,9 +898,10 @@ var tmi = (() => {
     onIrcLine(line) {
       const ircMessage = parse(line, parseTag2);
       if (!ircMessage) {
-        return;
+        return false;
       }
       this.onIrcMessage(ircMessage);
+      return true;
     }
     onIrcMessage(ircMessage) {
       this.emit("ircMessage", ircMessage);

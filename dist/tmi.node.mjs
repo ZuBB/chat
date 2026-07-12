@@ -319,6 +319,11 @@ var ConnectionClosedError = class extends Error {
   channel;
   generation;
   timeoutMs;
+}, ProtocolError = class extends Error {
+  line;
+  constructor(message, line, options) {
+    super(message, options), this.name = "ProtocolError", this.line = line.slice(0, 200);
+  }
 }, Client = class extends EventEmitter {
   socket = void 0;
   keepalive = {
@@ -445,7 +450,13 @@ var ConnectionClosedError = class extends Error {
   }
   onSocketMessage(event) {
     event.data.trim().split(`\r
-`).forEach((line) => this.onIrcLine(line));
+`).forEach((line) => {
+      try {
+        this.onIrcLine(line) || this.emit("error", new ProtocolError("Unable to parse IRC line", line));
+      } catch (error) {
+        this.emit("error", error instanceof ProtocolError ? error : new ProtocolError("IRC message handler failed", line, { cause: error }));
+      }
+    });
   }
   onSocketClose(event) {
     clearInterval(this.keepalive.pingInterval), clearTimeout(this.keepalive.pingTimeout), this.clearChannels(), this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation)), this.wasCloseCalled && this.setState("disconnected"), !this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect && this.requestReconnect("Socket was closed unexpectedly"), this.emit("close", {
@@ -504,7 +515,7 @@ var ConnectionClosedError = class extends Error {
   }
   onIrcLine(line) {
     let ircMessage = parse(line, parseTag);
-    ircMessage && this.onIrcMessage(ircMessage);
+    return ircMessage ? (this.onIrcMessage(ircMessage), !0) : !1;
   }
   onIrcMessage(ircMessage) {
     switch (this.emit("ircMessage", ircMessage), ircMessage.command) {
@@ -1299,6 +1310,7 @@ export {
   Client,
   CommandTimeoutError,
   ConnectionClosedError,
+  ProtocolError,
   src_default as default,
   parseTag
 };

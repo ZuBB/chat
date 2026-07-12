@@ -68,6 +68,10 @@ export declare class CommandTimeoutError extends Error {
     readonly timeoutMs: number;
     constructor(command: string, channel: string | undefined, generation: number, timeoutMs: number);
 }
+export declare class ProtocolError extends Error {
+    readonly line: string;
+    constructor(message: string, line: string, options?: ErrorOptions);
+}
 export type OtherEvents = {
     ircMessage: [ircMessage: IrcMessage];
     error: [error: Error];
@@ -184,7 +188,7 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     private removeChannel;
     private clearChannels;
     getChannelPlaceholder(id?: string, login?: string): ChannelPlaceholder;
-    onIrcLine(line: string): void;
+    onIrcLine(line: string): boolean;
     onIrcMessage(ircMessage: IrcMessage): void | Promise<void>;
     private handlePING;
     private handlePONG;
