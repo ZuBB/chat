@@ -153,6 +153,9 @@ function formatPrefix(prefix) {
   return `${nick}${user ? `!${user}` : ""}${host ? `@${host}` : ""}`;
 }
 function formatChannel(channel) {
+  if (Array.isArray(channel)) {
+    return channel.map(formatChannel).join(",");
+  }
   return channel ? `${channel.startsWith("#") ? channel : `#${channel}`}` : "";
 }
 
@@ -219,7 +222,12 @@ var Identity = class _Identity {
   [/* @__PURE__ */ Symbol.for("nodejs.util.inspect.custom")]() {
     const name = this.name ? `"${this.name}"` : "undefined";
     const id = this.id ? `"${this.id}"` : this.id === "" ? '""' : "undefined";
-    const token = this.token ? typeof this.token === "string" ? this.token === "" ? '""' : "[hidden]" : "[hidden function]" : "undefined";
+    let token = "undefined";
+    if (typeof this.token === "string") {
+      token = this.token === "" ? '""' : "[hidden]";
+    } else if (this.token) {
+      token = "[hidden function]";
+    }
     return `Identity { name: ${name}, id: ${id}, token: ${token} }`;
   }
 };
@@ -280,6 +288,18 @@ var ChannelPlaceholder = class extends Channel {
   }
 };
 
+// src/lib/util.ts
+var ACTION_MESSAGE_PREFIX = "ACTION ";
+var ACTION_MESSAGE_SUFFIX = "";
+var ACTION_MESSAGE_PREFIX_LENGTH = ACTION_MESSAGE_PREFIX.length;
+var ACTION_MESSAGE_SUFFIX_LENGTH = ACTION_MESSAGE_SUFFIX.length;
+function isActionMessage(text) {
+  return text.startsWith(ACTION_MESSAGE_PREFIX) && text.endsWith(ACTION_MESSAGE_SUFFIX);
+}
+function trimActionMessage(text) {
+  return text.slice(ACTION_MESSAGE_PREFIX_LENGTH, -ACTION_MESSAGE_SUFFIX_LENGTH);
+}
+
 // src/lib/Collection.ts
 var Collection = class extends Map {
   toJSON() {
@@ -313,6 +333,7 @@ function parseTag2(key, value, params) {
     case "msgParamMonths":
     case "msgParamMultimonthDuration":
     case "msgParamMultimonthTenure":
+    case "msgParamRecipientCount":
     case "msgParamSenderCount":
     case "msgParamStreakMonths":
     case "msgParamThreshold":
@@ -370,13 +391,25 @@ function parseTag2(key, value, params) {
       if (!value) {
         return [key, []];
       }
-      return [key, value.split("/").map((emote) => {
-        const [id, raw] = emote.split(":");
+      return [key, value.split("/").map((n) => {
+        const [id, raw] = n.split(":");
         const indices = raw.split(",").map((pos) => {
           const [start, end] = pos.split("-");
           return [Number(start), Number(end) + 1];
         });
-        return { id, indices };
+        return { type: "emote", id, indices };
+      })];
+    }
+    // GIFs
+    case "gifs": {
+      if (!value) {
+        return [key, []];
+      }
+      return [key, value.split(",").map((n) => {
+        const [pos, id, url] = n.split("|");
+        const [start, end] = pos.split("-");
+        const indices = [[Number(start), Number(end) + 1]];
+        return { type: "gif", id, url, indices };
       })];
     }
     // Comma-separated lists
@@ -476,8 +509,6 @@ function parseTag2(key, value, params) {
 }
 
 // src/Client.ts
-var ACTION_MESSAGE_PREFIX = "ACTION ";
-var ACTION_MESSAGE_SUFFIX = "";
 var ANONYMOUS_GIFTER_LOGIN = "ananonymousgifter";
 function getUser(tags) {
   const { badges } = tags;
@@ -498,6 +529,48 @@ function getUser(tags) {
     type: tags.userType
   };
 }
+var ConnectionClosedError = class extends Error {
+  constructor(code, reason, generation) {
+    super(`Connection closed${reason ? `: ${reason}` : ""} (code ${code})`);
+    this.code = code;
+    this.reason = reason;
+    this.generation = generation;
+    this.name = "ConnectionClosedError";
+  }
+  code;
+  reason;
+  generation;
+};
+var AuthenticationError = class extends Error {
+  constructor(message, transient, options) {
+    super(message, options);
+    this.transient = transient;
+    this.name = "AuthenticationError";
+  }
+  transient;
+};
+var CommandTimeoutError = class extends Error {
+  constructor(command, channel, generation, timeoutMs) {
+    super(`Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`);
+    this.command = command;
+    this.channel = channel;
+    this.generation = generation;
+    this.timeoutMs = timeoutMs;
+    this.name = "CommandTimeoutError";
+  }
+  command;
+  channel;
+  generation;
+  timeoutMs;
+};
+var ProtocolError = class extends Error {
+  line;
+  constructor(message, line, options) {
+    super(message, options);
+    this.name = "ProtocolError";
+    this.line = line.slice(0, 200);
+  }
+};
 var Client = class extends EventEmitter {
   socket = void 0;
   keepalive = {
@@ -514,6 +587,32 @@ var Client = class extends EventEmitter {
   identity = new Identity();
   didConnectAnonymously;
   wasCloseCalled = false;
+  reconnectPromise;
+  failAttempt;
+  state = "disconnected";
+  generation = 0;
+  socketOpenTimeout;
+  authenticationTimeout;
+  tokenTimeoutMs = 15e3;
+  socketOpenTimeoutMs = 15e3;
+  authenticationTimeoutMs = 15e3;
+  joinTimeoutMs = 15e3;
+  reconnectBaseDelayMs = 1e3;
+  reconnectMultiplier = 1.23;
+  reconnectMaxDelayMs = 6e4;
+  reconnectStableResetMs = 3e4;
+  random = Math.random;
+  reconnectStableTimer;
+  commandTimeoutDefaultMs = 5e3;
+  commandTimeoutMinMs = 3e3;
+  commandTimeoutMaxMs = 15e3;
+  commandTimeoutMarginMs = 1e3;
+  smoothedRttMs;
+  stateChangedAt = Date.now();
+  connectedAt;
+  lastInboundAt;
+  pendingWaitCancellations = /* @__PURE__ */ new Set();
+  terminalAuthenticationFailure = false;
   constructor(opts) {
     super();
     this.channelsPendingJoin = (opts?.channels ?? []).reduce((p, n) => {
@@ -526,108 +625,276 @@ var Client = class extends EventEmitter {
     if (opts?.joinDelayMs !== void 0) {
       this.pendingChannelJoinDelayMs = opts.joinDelayMs;
     }
+    if (opts?.pingIntervalMs !== void 0) {
+      this.keepalive.pingIntervalSeconds = opts.pingIntervalMs / 1e3;
+    }
+    if (opts?.pingTimeoutMs !== void 0) {
+      this.keepalive.pingTimeoutSeconds = opts.pingTimeoutMs / 1e3;
+    }
+    this.socketOpenTimeoutMs = opts?.socketOpenTimeoutMs ?? this.socketOpenTimeoutMs;
+    this.tokenTimeoutMs = opts?.tokenTimeoutMs ?? this.tokenTimeoutMs;
+    this.authenticationTimeoutMs = opts?.authenticationTimeoutMs ?? this.authenticationTimeoutMs;
+    this.joinTimeoutMs = opts?.joinTimeoutMs ?? this.joinTimeoutMs;
+    this.reconnectBaseDelayMs = opts?.reconnectBaseDelayMs ?? this.reconnectBaseDelayMs;
+    this.reconnectMultiplier = opts?.reconnectMultiplier ?? this.reconnectMultiplier;
+    this.reconnectMaxDelayMs = opts?.reconnectMaxDelayMs ?? this.reconnectMaxDelayMs;
+    this.reconnectStableResetMs = opts?.reconnectStableResetMs ?? this.reconnectStableResetMs;
+    this.random = opts?.random ?? this.random;
+    this.commandTimeoutDefaultMs = opts?.commandTimeoutDefaultMs ?? this.commandTimeoutDefaultMs;
+    this.commandTimeoutMinMs = opts?.commandTimeoutMinMs ?? this.commandTimeoutMinMs;
+    this.commandTimeoutMaxMs = opts?.commandTimeoutMaxMs ?? this.commandTimeoutMaxMs;
+    this.commandTimeoutMarginMs = opts?.commandTimeoutMarginMs ?? this.commandTimeoutMarginMs;
+  }
+  setState(current) {
+    if (this.state === current) return;
+    const previous = this.state;
+    this.state = current;
+    this.stateChangedAt = Date.now();
+    this.emit("stateChange", { previous, current, generation: this.generation });
+    clearTimeout(this.reconnectStableTimer);
+    if (current === "ready") {
+      this.reconnectStableTimer = setTimeout(() => {
+        if (this.state === "ready") this.keepalive.reconnectAttempts = 0;
+      }, this.reconnectStableResetMs);
+      this.reconnectStableTimer.unref?.();
+    }
+  }
+  get connectionStatus() {
+    return Object.freeze({
+      generation: this.generation,
+      state: this.state,
+      stateChangedAt: this.stateChangedAt,
+      connectedAt: this.connectedAt,
+      lastInboundAt: this.lastInboundAt,
+      lastPingSentAt: this.keepalive.lastPingSent,
+      lastPongReceivedAt: this.keepalive.lastPongReceivedAt,
+      latencyMs: this.keepalive.latencyMs,
+      reconnectAttempts: this.keepalive.reconnectAttempts
+    });
   }
   connect() {
     if (this.isConnected()) {
       throw new Error("Client is already connected");
     }
     this.wasCloseCalled = false;
+    this.terminalAuthenticationFailure = false;
     this.didConnectAnonymously = void 0;
+    this.generation++;
+    this.setState("connecting");
     const socket = new WebSocket("wss://irc-ws.chat.twitch.tv:443");
     this.socket = socket;
-    socket.onmessage = (e) => this.onSocketMessage(e);
-    socket.onclose = (e) => this.onSocketClose(e);
-    socket.onopen = (e) => this.onSocketOpen(e);
-    socket.onerror = (e) => this.onSocketError(e);
+    socket.onmessage = (e) => {
+      if (this.socket === socket) this.onSocketMessage(e);
+    };
+    socket.onclose = (e) => {
+      if (this.socket === socket) this.onSocketClose(e);
+    };
+    socket.onopen = (e) => {
+      if (this.socket === socket) {
+        void this.onSocketOpen(socket, e).catch((error) => {
+          if (this.socket === socket) {
+            const authenticationError = error instanceof AuthenticationError ? error : new AuthenticationError("Failed to obtain an IRC authentication token", true, { cause: error });
+            this.emit("error", authenticationError);
+            this.requestReconnect("Connection setup failed");
+          }
+        });
+      }
+    };
+    socket.onerror = (e) => {
+      if (this.socket === socket) this.onSocketError(e);
+    };
+    this.socketOpenTimeout = setTimeout(() => {
+      if (this.socket === socket && socket.readyState !== WebSocket.OPEN) {
+        this.requestReconnect("WebSocket open timeout exceeded");
+      }
+    }, this.socketOpenTimeoutMs);
+    this.socketOpenTimeout.unref?.();
   }
   close() {
     this.wasCloseCalled = true;
-    if (this.isConnected()) {
-      this.socket.close();
-    }
+    this.setState("closing");
+    this.keepalive.cancelReconnect?.();
+    this.closeSocket();
   }
-  async reconnect(reason = "reconnect called") {
+  reconnect(reason = "reconnect called") {
+    if (this.reconnectPromise) return this.reconnectPromise;
+    this.reconnectPromise = this.performReconnect(reason).finally(() => {
+      this.reconnectPromise = void 0;
+    });
+    return this.reconnectPromise;
+  }
+  async performReconnect(reason) {
     if (this.keepalive.reconnectTimeout) {
       throw new Error("Cannot reconnect while already reconnecting");
     }
-    this.close();
-    const reconnectWaitTime = Math.min(1e3 * 1.23 ** this.keepalive.reconnectAttempts++, 6e4);
-    this.emit("reconnecting", {
-      attempts: this.keepalive.reconnectAttempts,
-      waitTime: reconnectWaitTime,
-      reason
-    });
-    let hasSettled = false;
-    let resolve;
-    let reject;
-    const promise = new Promise((res, rej) => {
-      resolve = res;
-      reject = rej;
-    });
-    this.keepalive.cancelReconnect = () => {
-      if (this.keepalive.reconnectTimeout) {
+    let cancel;
+    const cancellation = new Promise((_, reject) => {
+      cancel = () => {
         clearTimeout(this.keepalive.reconnectTimeout);
         this.keepalive.reconnectTimeout = void 0;
-      }
-      if (!hasSettled) {
-        hasSettled = true;
         reject(new Error("Reconnect cancelled"));
-      }
-    };
-    this.keepalive.reconnectTimeout = setTimeout(() => {
-      this.keepalive.cancelReconnect = void 0;
-      this.keepalive.reconnectTimeout = void 0;
-      if (!hasSettled) {
-        hasSettled = true;
-        this.connect();
-        resolve();
-      }
-    }, reconnectWaitTime);
+      };
+    });
+    this.keepalive.cancelReconnect = cancel;
     try {
-      await promise;
-    } catch (err) {
-      if (this.keepalive.reconnectTimeout) {
-        clearTimeout(this.keepalive.reconnectTimeout);
+      let retryReason = reason;
+      while (retryReason !== void 0) {
+        retryReason = await Promise.race([this.attemptReconnect(retryReason), cancellation]);
       }
+    } finally {
+      this.failAttempt = void 0;
       this.keepalive.cancelReconnect = void 0;
-      this.keepalive.reconnectTimeout = void 0;
-      throw err;
     }
   }
+  /** Resolves with `undefined` once authenticated, or with the reason the attempt failed and has to be retried. */
+  attemptReconnect(reason) {
+    this.closeSocket();
+    this.setState("reconnecting");
+    const exponentialDelay = Math.min(
+      this.reconnectBaseDelayMs * this.reconnectMultiplier ** this.keepalive.reconnectAttempts++,
+      this.reconnectMaxDelayMs
+    );
+    const reconnectWaitTime = exponentialDelay / 2 + this.random() * exponentialDelay / 2;
+    return new Promise((resolve, reject) => {
+      this.keepalive.reconnectTimeout = setTimeout(() => {
+        this.keepalive.reconnectTimeout = void 0;
+        const settle = (failure) => {
+          this.off("stateChange", listener);
+          this.failAttempt = void 0;
+          if (this.terminalAuthenticationFailure) {
+            reject(new AuthenticationError("Reconnect stopped: authentication failed", false));
+          } else {
+            resolve(failure);
+          }
+        };
+        const listener = ({ current }) => {
+          if (current === "connected") settle();
+        };
+        this.on("stateChange", listener);
+        this.failAttempt = settle;
+        this.connect();
+      }, reconnectWaitTime);
+      this.emit("reconnecting", {
+        attempts: this.keepalive.reconnectAttempts,
+        waitTime: reconnectWaitTime,
+        reason,
+        generation: this.generation,
+        state: this.state,
+        scheduledAt: Date.now() + reconnectWaitTime
+      });
+    });
+  }
+  waitForState(target) {
+    if (this.state === target || target === "connected" && (this.state === "joining" || this.state === "ready")) {
+      return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+      const listener = ({ current }) => {
+        if (current === target || target === "connected" && (current === "joining" || current === "ready")) {
+          this.off("stateChange", listener);
+          resolve();
+        }
+      };
+      this.on("stateChange", listener);
+    });
+  }
+  waitUntilReady() {
+    return this.waitForState("ready");
+  }
+  closeSocket() {
+    this.stopKeepalive();
+    clearTimeout(this.socketOpenTimeout);
+    clearTimeout(this.authenticationTimeout);
+    clearTimeout(this.reconnectStableTimer);
+    if (this.socket && this.socket.readyState !== WebSocket.CLOSING && this.socket.readyState !== WebSocket.CLOSED) {
+      this.socket.close();
+    }
+  }
+  requestReconnect(reason) {
+    if (this.failAttempt) {
+      this.failAttempt(reason);
+      return;
+    }
+    void this.reconnect(reason).catch((err) => {
+      if (!this.terminalAuthenticationFailure) this.emit("error", err);
+    });
+  }
   onSocketMessage(event) {
-    event.data.trim().split("\r\n").forEach((line) => this.onIrcLine(line));
+    this.lastInboundAt = Date.now();
+    event.data.trim().split("\r\n").forEach((line) => {
+      try {
+        if (!this.onIrcLine(line)) {
+          this.emit("error", new ProtocolError("Unable to parse IRC line", line));
+        }
+      } catch (error) {
+        this.emit("error", error instanceof ProtocolError ? error : new ProtocolError("IRC message handler failed", line, { cause: error }));
+      }
+    });
   }
   onSocketClose(event) {
     clearInterval(this.keepalive.pingInterval);
     clearTimeout(this.keepalive.pingTimeout);
     this.clearChannels();
-    if (!this.wasCloseCalled && !this.keepalive.cancelReconnect) {
-      this.reconnect("Socket was closed unexpectedly").catch((err) => {
-        this.emit("error", err);
-      });
+    this.cancelPendingWaits(new ConnectionClosedError(event.code, event.reason, this.generation));
+    if (this.wasCloseCalled) this.setState("disconnected");
+    if (!this.wasCloseCalled && !this.terminalAuthenticationFailure && !this.keepalive.cancelReconnect) {
+      this.requestReconnect("Socket was closed unexpectedly");
+    } else if (!this.wasCloseCalled) {
+      this.failAttempt?.("Socket was closed unexpectedly");
     }
     this.emit("close", {
       reason: event.reason,
       code: event.code,
-      wasCloseCalled: this.wasCloseCalled
+      wasCloseCalled: this.wasCloseCalled,
+      wasClean: event.wasClean,
+      generation: this.generation,
+      state: this.state,
+      lastInboundAt: this.lastInboundAt
     });
   }
-  async onSocketOpen(event) {
-    this.keepalive.reconnectAttempts = 0;
+  cancelPendingWaits(error) {
+    for (const cancel of [...this.pendingWaitCancellations]) cancel(error);
+  }
+  async onSocketOpen(socket, event) {
+    clearTimeout(this.socketOpenTimeout);
+    this.setState("authenticating");
     let token = "schmoopiie";
     let isAnon = this.identity.isAnonymous();
     if (!isAnon) {
-      const tokenValue = await this.identity.getToken();
+      const tokenValue = await this.withTimeout(
+        this.identity.getToken(),
+        this.tokenTimeoutMs,
+        new AuthenticationError("IRC authentication token resolution timed out", true)
+      );
+      if (this.socket !== socket) return;
       if (tokenValue) {
         token = `oauth:${tokenValue}`;
       } else {
         isAnon = true;
       }
     }
+    if (this.socket !== socket) return;
     this.didConnectAnonymously = isAnon;
     this.sendIrc({ command: "CAP REQ", params: ["twitch.tv/commands", "twitch.tv/tags"] });
     this.sendIrc({ command: "PASS", params: [token] });
     this.sendIrc({ command: "NICK", params: [isAnon ? "justinfan123456" : "justinfan"] });
+    this.authenticationTimeout = setTimeout(() => {
+      this.requestReconnect("IRC authentication timeout exceeded");
+    }, this.authenticationTimeoutMs);
+    this.authenticationTimeout.unref?.();
+  }
+  withTimeout(promise, timeoutMs, error) {
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => reject(error), timeoutMs);
+      timeout.unref?.();
+      promise.then((value) => {
+        clearTimeout(timeout);
+        resolve(value);
+      }, (error2) => {
+        clearTimeout(timeout);
+        reject(error2);
+      });
+    });
   }
   onSocketError(event) {
     this.emit("socketError", event);
@@ -656,9 +923,10 @@ var Client = class extends EventEmitter {
   onIrcLine(line) {
     const ircMessage = parse(line, parseTag2);
     if (!ircMessage) {
-      return;
+      return false;
     }
     this.onIrcMessage(ircMessage);
+    return true;
   }
   onIrcMessage(ircMessage) {
     this.emit("ircMessage", ircMessage);
@@ -715,19 +983,25 @@ var Client = class extends EventEmitter {
   }
   handlePONG(ircMessage) {
     clearTimeout(this.keepalive.pingTimeout);
+    this.keepalive.pingTimeout = void 0;
     this.keepalive.lastPongReceivedAt = Date.now();
     if (this.keepalive.lastPingSent === void 0) {
       throw new Error("Received PONG without having sent a PING");
     }
     this.keepalive.latencyMs = this.keepalive.lastPongReceivedAt - this.keepalive.lastPingSent;
-    this.emit("pong");
+    this.smoothedRttMs = this.smoothedRttMs === void 0 ? this.keepalive.latencyMs : this.smoothedRttMs * 0.8 + this.keepalive.latencyMs * 0.2;
+    this.emit("pong", {
+      generation: this.generation,
+      latencyMs: this.keepalive.latencyMs,
+      receivedAt: this.keepalive.lastPongReceivedAt
+    });
   }
   handlePRIVMSG({ tags, prefix, channel: channelString, params }) {
     const channel = this.getChannelById(tags.roomId) ?? this.getChannelPlaceholder(tags.roomId, channelString);
     let text = params[0];
-    const isAction = text.startsWith(ACTION_MESSAGE_PREFIX) && text.endsWith(ACTION_MESSAGE_SUFFIX);
+    const isAction = isActionMessage(text);
     if (isAction) {
-      text = text.slice(8, -1);
+      text = trimActionMessage(text);
     }
     let sharedChat;
     let cheer;
@@ -848,6 +1122,7 @@ var Client = class extends EventEmitter {
         text,
         flags: tags.flags,
         emotes: tags.emotes,
+        gifs: tags.gifs ?? [],
         isAction,
         isFirst: tags.firstMsg
       },
@@ -910,9 +1185,9 @@ var Client = class extends EventEmitter {
   handleUSERNOTICE({ tags, channel: channelString, params }) {
     const channel = this.getChannelById(tags.roomId) ?? this.getChannelPlaceholder(tags.roomId, channelString);
     let text = params[0] ?? "";
-    const isAction = text.startsWith(ACTION_MESSAGE_PREFIX) && text.endsWith(ACTION_MESSAGE_SUFFIX);
+    const isAction = isActionMessage(text);
     if (isAction) {
-      text = text.slice(8, -1);
+      text = trimActionMessage(text);
     }
     const user = {
       ...getUser(tags),
@@ -935,7 +1210,15 @@ var Client = class extends EventEmitter {
       if (typeof plan !== "string" || plan === PRIME) {
         return 1;
       }
-      return parseInt(plan.slice(0, 1));
+      return parseInt(plan[0], 10);
+    };
+    const getSubPlan = (tags2) => {
+      return {
+        name: tags2.msgParamSubPlanName,
+        plan: tags2.msgParamSubPlan,
+        tier: getTier(tags2.msgParamSubPlan),
+        isPrime: tags2.msgParamSubPlan === PRIME
+      };
     };
     switch (tags.msgId) {
       case "announcement": {
@@ -947,6 +1230,7 @@ var Client = class extends EventEmitter {
             text,
             flags: tags.flags,
             emotes: tags.emotes,
+            gifs: [],
             isAction,
             isFirst: "firstMsg" in tags && tags.firstMsg === true
           },
@@ -966,12 +1250,7 @@ var Client = class extends EventEmitter {
           type: "sub",
           channel,
           user,
-          plan: {
-            name: tags.msgParamSubPlanName,
-            plan: tags.msgParamSubPlan,
-            tier: getTier(tags.msgParamSubPlan),
-            isPrime: tags.msgParamSubPlan === PRIME
-          },
+          plan: getSubPlan(tags),
           multiMonth: {
             duration: tags.msgParamMultimonthDuration ?? 0
           },
@@ -1017,12 +1296,7 @@ var Client = class extends EventEmitter {
             tenure: tags.msgParamMultimonthTenure ?? 0
           },
           streak,
-          plan: {
-            name: tags.msgParamSubPlanName,
-            plan: tags.msgParamSubPlan,
-            tier: getTier(tags.msgParamSubPlan),
-            isPrime: tags.msgParamSubPlan === PRIME
-          },
+          plan: getSubPlan(tags),
           gift,
           tags
         });
@@ -1045,12 +1319,7 @@ var Client = class extends EventEmitter {
             display: tags.msgParamRecipientDisplayName
           },
           cumulativeMonths: tags.msgParamMonths,
-          plan: {
-            name: tags.msgParamSubPlanName,
-            plan: tags.msgParamSubPlan,
-            tier: getTier(tags.msgParamSubPlan),
-            isPrime: tags.msgParamSubPlan === PRIME
-          },
+          plan: getSubPlan(tags),
           gift: {
             months: tags.msgParamGiftMonths,
             theme: tags.msgParamGiftTheme,
@@ -1076,12 +1345,7 @@ var Client = class extends EventEmitter {
           type: "subMysteryGift",
           channel,
           user,
-          plan: {
-            name: void 0,
-            plan: tags.msgParamSubPlan,
-            tier: getTier(tags.msgParamSubPlan),
-            isPrime: false
-          },
+          plan: { ...getSubPlan(tags), name: void 0 },
           mystery: {
             id: tags.msgParamCommunityGiftId,
             count: tags.msgParamMassGiftCount,
@@ -1153,6 +1417,16 @@ var Client = class extends EventEmitter {
         });
         break;
       }
+      case "gifteddropssummary": {
+        this.emit("drops", {
+          type: "giftedDropsSummary",
+          channel,
+          user,
+          recipientCount: tags.msgParamRecipientCount,
+          tags
+        });
+        break;
+      }
       case "raid": {
         this.emit("raid", {
           channel,
@@ -1174,9 +1448,9 @@ var Client = class extends EventEmitter {
       }
       case "bitsbadgetier": {
         this.emit("badgeUpgrade", {
+          type: "bits",
           channel,
           user,
-          type: "bits",
           threshold: tags.msgParamThreshold,
           tags,
           message: {
@@ -1184,6 +1458,7 @@ var Client = class extends EventEmitter {
             text,
             flags: tags.flags,
             emotes: tags.emotes,
+            gifs: [],
             isAction,
             isFirst: "firstMsg" in tags && tags.firstMsg === true
           }
@@ -1192,9 +1467,9 @@ var Client = class extends EventEmitter {
       }
       case "socialsharingbadge": {
         this.emit("badgeUpgrade", {
+          type: "socialSharing",
           channel,
           user,
-          type: "socialSharing",
           threshold: tags.msgParamCurrentBadgeLevel,
           tags,
           message: {
@@ -1202,6 +1477,7 @@ var Client = class extends EventEmitter {
             text,
             flags: tags.flags,
             emotes: tags.emotes,
+            gifs: [],
             isAction,
             isFirst: "firstMsg" in tags && tags.firstMsg === true
           }
@@ -1210,16 +1486,37 @@ var Client = class extends EventEmitter {
       }
       case "viewermilestone": {
         const isValidMilestoneType = (category) => {
-          return category !== "";
+          return category !== "" && category !== "modiversary";
         };
         this.emit("viewerMilestone", {
+          type: isValidMilestoneType(tags.msgParamCategory) ? tags.msgParamCategory : "watch-streak",
           channel,
           user,
-          type: isValidMilestoneType(tags.msgParamCategory) ? tags.msgParamCategory : "watch-streak",
           milestone: {
             id: tags.msgParamId,
             value: tags.msgParamValue,
             reward: tags.msgParamCopoReward
+          },
+          message: {
+            id: tags.id,
+            text,
+            flags: tags.flags,
+            emotes: tags.emotes,
+            isAction
+          },
+          tags
+        });
+        break;
+      }
+      case "modiversary": {
+        this.emit("viewerMilestone", {
+          type: "modiversary",
+          channel,
+          user,
+          milestone: {
+            id: "",
+            value: tags.msgParamMonths,
+            reward: 0
           },
           message: {
             id: tags.id,
@@ -1260,13 +1557,19 @@ var Client = class extends EventEmitter {
     const { msgId } = tags;
     if (!msgId) {
       const message = params[1];
-      this.close();
       switch (message) {
         case "Login authentication failed":
+          this.terminalAuthenticationFailure = true;
+          this.emit("error", new AuthenticationError(message, false));
+          this.closeSocket();
+          this.failAttempt?.(message);
           break;
         case "Improperly formatted auth":
-          const error = new Error(`Catatrophic error: ${message}`);
+          this.terminalAuthenticationFailure = true;
+          const error = new AuthenticationError(message, false);
           this.emit("error", error);
+          this.closeSocket();
+          this.failAttempt?.(message);
           break;
       }
       return;
@@ -1416,8 +1719,12 @@ var Client = class extends EventEmitter {
     }
   }
   handle376(ircMessage) {
+    clearTimeout(this.authenticationTimeout);
     this.identity.name = ircMessage.params[0];
-    this.emit("connect");
+    this.connectedAt = Date.now();
+    this.setState("connected");
+    this.startKeepalive();
+    this.emit("connect", { generation: this.generation, state: this.state, connectedAt: this.connectedAt });
     this.joinPendingChannels();
   }
   isConnected() {
@@ -1432,19 +1739,21 @@ var Client = class extends EventEmitter {
   sendIrc(opts) {
     const result = format({
       ...opts,
-      channel: opts.channel?.toString()
+      channel: Array.isArray(opts.channel) ? opts.channel.map((n) => n.toString()) : opts.channel?.toString()
     });
     if (!result) {
       throw new Error("Result message is empty");
     }
     this.send(result);
+    return result;
   }
   async join(channelName) {
+    this.setState("joining");
     const channel = typeof channelName === "string" ? Channel.toIrc(channelName) : channelName.toString();
     const responder = this.waitForCommand(
       this.didConnectAnonymously ? "JOIN" : "USERSTATE",
       (m) => m.prefix.nick ? m.prefix.nick === this.identity.name : true,
-      { channelHint: channel }
+      { channelHint: channel, timeoutMs: this.joinTimeoutMs }
     );
     this.sendIrc({ command: "JOIN", channel });
     await responder;
@@ -1494,11 +1803,25 @@ var Client = class extends EventEmitter {
     return `tmi.js-${nonce}`;
   }
   ping() {
+    if (this.keepalive.pingTimeout || !this.isConnected()) {
+      return;
+    }
     this.keepalive.lastPingSent = Date.now();
     this.sendIrc({ command: "PING" });
     this.keepalive.pingTimeout = setTimeout(() => {
-      this.reconnect("Ping timeout exceeded");
+      this.requestReconnect("Ping timeout exceeded");
     }, this.keepalive.pingTimeoutSeconds * 1e3);
+  }
+  startKeepalive() {
+    this.stopKeepalive();
+    this.keepalive.pingInterval = setInterval(() => this.ping(), this.keepalive.pingIntervalSeconds * 1e3);
+    this.keepalive.pingInterval.unref?.();
+  }
+  stopKeepalive() {
+    clearInterval(this.keepalive.pingInterval);
+    clearTimeout(this.keepalive.pingTimeout);
+    this.keepalive.pingInterval = void 0;
+    this.keepalive.pingTimeout = void 0;
   }
   async joinPendingChannels() {
     for (const channel of this.channelsPendingJoin) {
@@ -1512,11 +1835,17 @@ var Client = class extends EventEmitter {
         this.emit("error", newError);
       }
     }
+    if (this.isConnected()) this.setState("ready");
   }
   waitForCommand(command, filterCallback, opts) {
     return new Promise((resolve, reject) => {
+      const generation = this.generation;
       const failOnDrop = opts?.failOnDrop ?? true;
-      const timeoutMs = opts?.timeoutMs ?? Math.max(1e3, Math.min(this.keepalive.maxWaitTimeoutMs, (this.keepalive.latencyMs ?? 500) * 2));
+      const adaptiveTimeout = this.smoothedRttMs === void 0 ? this.commandTimeoutDefaultMs : this.smoothedRttMs * 2 + this.commandTimeoutMarginMs;
+      const timeoutMs = opts?.timeoutMs ?? Math.max(
+        this.commandTimeoutMinMs,
+        Math.min(this.commandTimeoutMaxMs, adaptiveTimeout)
+      );
       const channelHint = opts?.channelHint;
       const commandListener = (ircMessage) => {
         if (ircMessage.command === command && (!channelHint || ircMessage.channel === channelHint) && (!filterCallback || filterCallback(ircMessage))) {
@@ -1537,19 +1866,24 @@ var Client = class extends EventEmitter {
         if (failOnDrop) {
           this.off("messageDropped", dropListener);
         }
+        this.pendingWaitCancellations.delete(cancelOnClose);
+      };
+      const cancelOnClose = (error) => {
+        if (error.generation !== generation) return;
+        stop();
+        clearTimeout(timeout);
+        reject(error);
       };
       const timeout = setTimeout(() => {
         stop();
-        const err = new Error(
-          `Did not receive command in time (Command: ${command}, Waited: ${timeoutMs}ms)`,
-          { cause: command }
-        );
+        const err = new CommandTimeoutError(command, channelHint, generation, timeoutMs);
         reject(err);
       }, timeoutMs);
       if (typeof timeout !== "number" && timeout) {
         timeout.unref?.();
       }
       this.on("ircMessage", commandListener);
+      this.pendingWaitCancellations.add(cancelOnClose);
       if (failOnDrop) {
         this.on("messageDropped", dropListener);
       }
@@ -1563,9 +1897,13 @@ var src_default = {
   parseTag: parseTag2
 };
 export {
+  AuthenticationError,
   Channel,
   ChannelPlaceholder,
   Client,
+  CommandTimeoutError,
+  ConnectionClosedError,
+  ProtocolError,
   src_default as default,
   parseTag2 as parseTag
 };

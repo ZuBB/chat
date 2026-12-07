@@ -1,6 +1,6 @@
 import type { ChannelString, IrcMessage } from '@tmi.js/irc-parser';
 import { Collection } from './lib/Collection';
-import { Emote, MessageFlag } from './types';
+import { Emote, GIF, MessageFlag } from './types';
 export interface PrefixHostOnly {
     nick: undefined;
     user: undefined;
@@ -44,6 +44,7 @@ export declare namespace PRIVMSG {
         color: TagType.color;
         displayName: TagType.displayName;
         emotes: TagType.emotes;
+        gifs?: TagType.gifs;
         firstMsg: TagType.firstMsg;
         flags: TagType.flags;
         id: TagType.id;
@@ -306,6 +307,12 @@ export declare namespace USERNOTICE {
         msgParamSubPlan: SubPlanTierString;
     }
     /**
+     * @example `${string}'s gift gave drops progress to ${number} users!`
+     */
+    interface TabsGiftedDropsSummary extends BaseTags<'gifteddropssummary'> {
+        msgParamRecipientCount: TagType.msgParamRecipientCount;
+    }
+    /**
      * @example `${string} is paying forward the Gift they got from ${string} to ${string}!`
      */
     interface TagsStandardPayForward extends BaseTags<'standardpayforward'>, BaseTags_PayForward {
@@ -357,6 +364,12 @@ export declare namespace USERNOTICE {
         msgParamId: TagType.msgParamId;
         msgParamValue: TagType.msgParamValue;
     }
+    /**
+     * @example `has been a moderator for ${number} months!`
+     */
+    interface TagsModiversary extends BaseTags<'modiversary'> {
+        msgParamMonths: TagType.msgParamMonths;
+    }
     interface TagsSharedChatNotice extends BaseTags<'sharedchatnotice'> {
         sourceBadgeInfo: BadgeInfo;
         sourceBadges: Badges;
@@ -365,7 +378,7 @@ export declare namespace USERNOTICE {
         sourceOnly: TagType.sourceOnly;
         sourceRoomId: TagType.sourceRoomId;
     }
-    type Tags = TagsAnnouncement | TagsRaid | TagsUnraid | TagsSub | TagsResub | TagsSubGift | TagsSubMysteryGift | TagsStandardPayForward | TagsCommunityPayForward | TagsGiftPaidUpgrade | TagsPrimePaidUpgrade | TagsBitsBadgeTier | TagsSocialSharingBadge | TagsViewerMilestone | TagsSharedChatNotice;
+    type Tags = TagsAnnouncement | TagsRaid | TagsUnraid | TagsSub | TagsResub | TagsSubGift | TagsSubMysteryGift | TabsGiftedDropsSummary | TagsStandardPayForward | TagsCommunityPayForward | TagsGiftPaidUpgrade | TagsPrimePaidUpgrade | TagsBitsBadgeTier | TagsSocialSharingBadge | TagsViewerMilestone | TagsModiversary | TagsSharedChatNotice;
     type IrcMessage = IM<Command, Tags, PrefixHostOnly, ChannelString, [message: string]>;
 }
 export declare namespace NOTICE {
@@ -462,6 +475,7 @@ export declare namespace TagType {
     type msgParamMonths = number;
     type msgParamMultimonthDuration = number;
     type msgParamMultimonthTenure = number;
+    type msgParamRecipientCount = number;
     type msgParamSenderCount = number;
     type msgParamStreakMonths = number;
     type msgParamThreshold = number;
@@ -492,6 +506,7 @@ export declare namespace TagType {
     type sourceBadgeInfo = BadgeInfo;
     type sourceBadges = Badges;
     type emotes = Emote[];
+    type gifs = GIF[];
     type emoteSets = string[];
     type threadId = [string, string];
     type flags = MessageFlag[];

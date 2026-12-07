@@ -1,6 +1,6 @@
 import type { Badges, BadgeInfo, TagType, UserType, PRIVMSG, ROOMSTATE, USERNOTICE, WHISPER, GLOBALUSERSTATE, CLEARCHAT, CLEARMSG } from '../irc';
 import Channel from '../lib/Channel';
-import type { Emote, MessageFlag } from '../types';
+import type { Emote, GIF, MessageFlag } from '../types';
 interface User {
     id: string;
     login: string;
@@ -84,6 +84,7 @@ export declare namespace Message {
             text: string;
             flags: MessageFlag[];
             emotes: Emote[];
+            gifs: GIF[];
             isAction: boolean;
             isFirst: boolean;
         };
@@ -302,6 +303,18 @@ export declare namespace Subscription {
     export type Event = EventSub | EventResub | EventSubGift | EventSubMysteryGift | EventStandardPayForward | EventCommunityPayForward | EventGiftPaidUpgrade | EventPrimePaidUpgrade;
     export {};
 }
+export declare namespace Drops {
+    interface EventBase<Type> {
+        type: Type;
+        channel: Channel;
+        user: UserExtra;
+    }
+    interface EventGiftedDropsSummary extends EventBase<'giftedDropsSummary'> {
+        recipientCount: TagType.msgParamRecipientCount;
+        tags: USERNOTICE.TabsGiftedDropsSummary;
+    }
+    type Event = EventGiftedDropsSummary;
+}
 export declare namespace Moderation {
     interface EventBase<Type, Tags> {
         type: Type;
@@ -342,17 +355,10 @@ export declare namespace Unraid {
     }
 }
 export declare namespace ViewerMilestone {
-    interface BaseEvent {
+    interface BaseEvent<Type, Tags> {
+        type: Type;
         channel: Channel;
         user: UserExtra;
-    }
-    export interface Event extends BaseEvent {
-        type: 'watch-streak';
-        milestone: {
-            id: TagType.msgParamId;
-            value: TagType.msgParamValue;
-            reward: TagType.msgParamCopoReward;
-        };
         message: {
             id: TagType.id;
             text: string;
@@ -360,8 +366,23 @@ export declare namespace ViewerMilestone {
             emotes: Emote[];
             isAction: boolean;
         };
-        tags: USERNOTICE.TagsViewerMilestone;
+        tags: Tags;
     }
+    export interface EventWatchStreak extends BaseEvent<'watch-streak', USERNOTICE.TagsViewerMilestone> {
+        milestone: {
+            id: TagType.msgParamId;
+            value: TagType.msgParamValue;
+            reward: TagType.msgParamCopoReward;
+        };
+    }
+    export interface EventModiversary extends BaseEvent<'modiversary', USERNOTICE.TagsModiversary> {
+        milestone: {
+            id: '';
+            value: TagType.msgParamMonths;
+            reward: 0;
+        };
+    }
+    export type Event = EventWatchStreak | EventModiversary;
     export {};
 }
 export declare namespace SharedChatNotice {

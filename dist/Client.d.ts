@@ -3,10 +3,27 @@ import EventEmitter from './lib/EventEmitter';
 import Identity, { type TokenValue } from './lib/Identity';
 import Channel, { ChannelPlaceholder } from './lib/Channel';
 import * as irc from './irc';
-import type { GlobalUserState, Message, Moderation, RoomState, Raid, Subscription, SharedChatNotice, Unraid, UserState, ViewerMilestone, Whisper } from './twitch/events';
+import type { Drops, GlobalUserState, Message, Moderation, RoomState, Raid, Subscription, SharedChatNotice, Unraid, UserState, ViewerMilestone, Whisper } from './twitch/events';
 export interface ClientOptions {
     token: TokenValue;
     channels: string[];
+    /** Interval between client-originated IRC PING commands. Defaults to 15 seconds. */
+    pingIntervalMs: number;
+    /** Time to wait for PONG before reconnecting. Defaults to 10 seconds. */
+    pingTimeoutMs: number;
+    socketOpenTimeoutMs: number;
+    tokenTimeoutMs: number;
+    authenticationTimeoutMs: number;
+    joinTimeoutMs: number;
+    reconnectBaseDelayMs: number;
+    reconnectMultiplier: number;
+    reconnectMaxDelayMs: number;
+    reconnectStableResetMs: number;
+    random: () => number;
+    commandTimeoutDefaultMs: number;
+    commandTimeoutMinMs: number;
+    commandTimeoutMaxMs: number;
+    commandTimeoutMarginMs: number;
     /**
      * Set the minimum delay between sending join method calls for channels queued with the Client options or after
      * reconnecting. Defaults to `500` milliseconds.
@@ -14,20 +31,73 @@ export interface ClientOptions {
     joinDelayMs: number;
 }
 export type ConnectionEvents = {
-    connect: void;
+    connect: {
+        generation: number;
+        state: ConnectionState;
+        connectedAt: number;
+    };
     close: {
         reason: string;
         code: number;
         wasCloseCalled: boolean;
+        wasClean?: boolean;
+        generation: number;
+        state: ConnectionState;
+        lastInboundAt?: number;
     };
     socketError: Event;
     reconnecting: {
         attempts: number;
         waitTime: number;
         reason: string;
+        generation: number;
+        state: ConnectionState;
+        scheduledAt: number;
     };
-    pong: void;
+    pong: {
+        generation: number;
+        latencyMs: number;
+        receivedAt: number;
+    };
+    stateChange: {
+        previous: ConnectionState;
+        current: ConnectionState;
+        generation: number;
+    };
 };
+export type ConnectionState = 'disconnected' | 'connecting' | 'authenticating' | 'connected' | 'joining' | 'ready' | 'reconnecting' | 'closing';
+export interface ConnectionStatus {
+    readonly generation: number;
+    readonly state: ConnectionState;
+    readonly stateChangedAt: number;
+    readonly connectedAt?: number;
+    readonly lastInboundAt?: number;
+    readonly lastPingSentAt?: number;
+    readonly lastPongReceivedAt?: number;
+    readonly latencyMs?: number;
+    readonly reconnectAttempts: number;
+}
+export declare class ConnectionClosedError extends Error {
+    readonly code: number;
+    readonly reason: string;
+    readonly generation: number;
+    constructor(code: number, reason: string, generation: number);
+}
+export declare class AuthenticationError extends Error {
+    readonly transient: boolean;
+    constructor(message: string, transient: boolean, options?: ErrorOptions);
+}
+export declare class CommandTimeoutError extends Error {
+    readonly command: string;
+    readonly channel: string | undefined;
+    readonly generation: number;
+    readonly timeoutMs: number;
+    constructor(command: string, channel: string | undefined, generation: number, timeoutMs: number);
+}
+export declare class ProtocolError extends Error {
+    readonly line: string;
+    constructor(message: string, line: string, options?: ErrorOptions);
+}
 export type OtherEvents = {
     ircMessage: [ircMessage: IrcMessage];
     error: [error: Error];
@@ -52,6 +122,7 @@ export type ChatEvents = {
     unraid: Unraid.Event;
     sub: Subscription.Event;
     badgeUpgrade: Message.EventBadgeUpgrade;
+    drops: Drops.Event;
     viewerMilestone: ViewerMilestone.Event;
     sharedChatNotice: SharedChatNotice.Event;
     join: {
@@ -101,20 +172,57 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     identity: Identity;
     didConnectAnonymously?: boolean;
     wasCloseCalled: boolean;
+    private reconnectPromise?;
+    private failAttempt?;
+    state: ConnectionState;
+    private generation;
+    private socketOpenTimeout?;
+    private authenticationTimeout?;
+    private tokenTimeoutMs;
+    private socketOpenTimeoutMs;
+    private authenticationTimeoutMs;
+    private joinTimeoutMs;
+    private reconnectBaseDelayMs;
+    private reconnectMultiplier;
+    private reconnectMaxDelayMs;
+    private reconnectStableResetMs;
+    private random;
+    private reconnectStableTimer?;
+    private commandTimeoutDefaultMs;
+    private commandTimeoutMinMs;
+    private commandTimeoutMaxMs;
+    private commandTimeoutMarginMs;
+    private smoothedRttMs?;
+    private stateChangedAt;
+    private connectedAt?;
+    private lastInboundAt?;
+    private pendingWaitCancellations;
+    private terminalAuthenticationFailure;
     constructor(opts?: Partial<ClientOptions>);
+    private setState;
+    get connectionStatus(): ConnectionStatus;
     connect(): void;
     close(): void;
     reconnect(reason?: string): Promise<void>;
+    private performReconnect;
+    /** Resolves with `undefined` once authenticated, or with the reason the attempt failed and has to be retried. */
+    private attemptReconnect;
+    private waitForState;
+    waitUntilReady(): Promise<void>;
+    private closeSocket;
+    private requestReconnect;
     private onSocketMessage;
     private onSocketClose;
+    private cancelPendingWaits;
     private onSocketOpen;
+    private withTimeout;
     private onSocketError;
     getChannelById(id: string): Channel | undefined;
     getChannelByLogin(login: string): Channel | undefined;
     private removeChannel;
     private clearChannels;
     getChannelPlaceholder(id?: string, login?: string): ChannelPlaceholder;
-    onIrcLine(line: string): void;
+    onIrcLine(line: string): boolean;
     onIrcMessage(ircMessage: IrcMessage): void | Promise<void>;
     private handlePING;
     private handlePONG;
@@ -137,14 +245,16 @@ export declare class Client extends EventEmitter<ToTuples<ClientEvents>> {
     };
     send(message: string): void;
     sendIrc(opts: {
-        channel?: string | Channel;
-    } & Omit<FormatMessage, 'channel'>): void;
+        channel?: FormatMessage['channel'] | Channel | Channel[];
+    } & Omit<FormatMessage, 'channel'>): string;
     join(channelName: string | Channel): Promise<void>;
     part(channelName: string | Channel): Promise<void>;
     say(channelName: string | Channel, message: string, tags?: Record<string, any>): Promise<IrcMessage>;
     reply(channelName: string | Channel, message: string, replyParentMsgId: string, tags?: Record<string, any>): Promise<IrcMessage>;
     private generateClientNonce;
     private ping;
+    private startKeepalive;
+    private stopKeepalive;
     private joinPendingChannels;
     private waitForCommand;
 }
